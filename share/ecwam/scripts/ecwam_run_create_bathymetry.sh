@@ -191,7 +191,7 @@ else
 
   if [[ $wambathy = "ETOPO1" ]] ; then
     echo "\n\n\t Getting ETOPO1 data set\n"
-    link_bathymetry_input "${ETOPO1}" ETOPO1_Ice_g_int.xyz || exit 1
+    link_bathymetry_input "${ETOPO1}" ETOPO1_Ice_g_int.bin || exit 1
     CREATE_WAM_BATHYMETRY_EXE=${CREATE_WAM_BATHYMETRY_ETOPO1}-${prec}
   else
     echo "\n\n\t Getting ETOPO2 data set\n"

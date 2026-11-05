@@ -182,6 +182,9 @@ https://get.ecmwf.int/repository/ecwam. If still not available, they will be com
 The cache path will then be populated with computed, or downloaded data,
 or with symbolic links to found data in the `ECWAM_DATA_PATH`s.
 
+The `ETOPO1` environment variable can override the input dataset path. The
+wrapper expects headerless big-endian INT16 input.
+
 Grid tables are always computed and never cached. THey are placed in the `<run-dir>`
 
 **Bathymetry versions**
