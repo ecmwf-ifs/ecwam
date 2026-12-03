@@ -194,6 +194,8 @@ PROGRAM CREATE_BATHY_ETOPO1
       INTEGER(KIND=JWIM) :: NLANDCENTREPM, NLANDCENTREMAX, NLANDCENTRE, NIOBSLAT
       INTEGER(KIND=JWIM) :: NSEA, NLAND, NSEASH
       INTEGER(KIND=JWIM) :: ILONL, ILONR, ILATB, ILATT
+!     Latitude bounds for the two component scans of a diagonal or corner.
+      INTEGER(KIND=JWIM) :: ILATTNS, ILATBNS, ILATTEW, ILATBEW
       INTEGER(KIND=JWIM) :: NTOT, ICOUNT, IC, IR
       INTEGER(KIND=JWIM) :: NREFERENCE
       INTEGER(KIND=JWIM) :: IX, IXLP, NJM, NJP, NIM, NIP, IH
@@ -945,6 +947,8 @@ IF ( LLOBSTROUT ) THEN
 !       EXCEPT IF WAM DEPTH OF THE SAME ORDER OF MAGITUDE (.NOT. LLEXCLTHRSHOLD) .
 !       ALSO COMPUTE THE DEPTH THAT IS CONSIDERED TO BE FULLY BLOCKING AS IF IT WAS LAND (IBLOCKDPT).
 !       ALSO SET THE LAND SEA MASK
+!$OMP PARALLEL DO SCHEDULE(DYNAMIC,1) &
+!$OMP& PRIVATE(K,IX,XX,RR,XKEXTHRS,ALPR,REXCLTHRSHOLD)
         DO K=1,NGY
           DO IX=1,NLONRGG(K)
             IF (WAMDEPTH(IX,K) < 0.0_JWRU) THEN
@@ -961,6 +965,7 @@ IF ( LLOBSTROUT ) THEN
             ENDIF
           ENDDO
         ENDDO
+!$OMP END PARALLEL DO
 
 
 !       NORTH-SOUTH OBSTRUCTIONS
@@ -970,14 +975,14 @@ IF ( LLOBSTROUT ) THEN
 !       IS=2 is for the north-south advection
         CALL REPORT_TIMING('Obstruction thresholds', ITIMER_OBSTRUCTION)
         WRITE(IU06,*) 'CREATE NORTH-SOUTH OBSTRUCTIONS '
-        DO IS=1,2
 !$OMP PARALLEL DO SCHEDULE(DYNAMIC,1) &
-!$OMP& PRIVATE(K,KT,KB,STEPT,STEPB,XLATT,XLATB,ILATT,ILATB,IX) &
+!$OMP& PRIVATE(K,IS,KT,KB,STEPT,STEPB,XLATT,XLATB,ILATT,ILATB,IX) &
 !$OMP& PRIVATE(XLONL,XLONR,ILONL,ILONR,NOBSTRCT,NBLOCKLAND) &
 !$OMP& PRIVATE(I,NIOBSLON,LLAND,LREALLAND,J,LNSW,L1ST) &
 !$OMP& PRIVATE(NTOTPTS)
 !         LOOP OVER MODEL LATITUDES
-          DO K=1,NGY
+        DO K=1,NGY
+          DO IS=1,2
             IF (IS == 1) THEN
               KT=K
               KB=K-1
@@ -1139,24 +1144,24 @@ IF ( LLOBSTROUT ) THEN
               ENDIF
             ENDDO
           ENDDO
-!$OMP END PARALLEL DO
         ENDDO
+!$OMP END PARALLEL DO
 
 
 !       EAST-WEST OBSTRUCTIONS
 !       -----------------------
 !       IS=1 is for the west-east advection
 !       IS=2 is for the east-west advection
-  CALL REPORT_TIMING('Obstruction north-south', ITIMER_OBSTRUCTION)
+        CALL REPORT_TIMING('Obstruction north-south', ITIMER_OBSTRUCTION)
         WRITE(IU06,*) 'CREATE EAST-WEST OBSTRUCTIONS '
-        DO IS=1,2
 !$OMP PARALLEL DO SCHEDULE(DYNAMIC,1) &
-!$OMP& PRIVATE(K,XLATT,XLATB,ILATT,ILATB,IX) &
+!$OMP& PRIVATE(K,IS,XLATT,XLATB,ILATT,ILATB,IX) &
 !$OMP& PRIVATE(XLONL,XLONR,ILONL,ILONR,NOBSTRCT,NBLOCKLAND) &
 !$OMP& PRIVATE(J,NIOBSLAT,LLAND,LREALLAND,I,LNSW,L1ST) &
 !$OMP& PRIVATE(NTOTPTS)
 !         LOOP OVER MODEL LATITUDES
-          DO K=1,NGY
+        DO K=1,NGY
+          DO IS=1,2
 !           LATIDUNAL INDEX OF THE OF THE SUBGRID POINTS THAT ARE INSIDE THE MODEL GRID BOX:  
             XLATT=XLAT(K)+0.5_JWRU*DXDELLA
             XLATB=XLAT(K)-0.5_JWRU*DXDELLA
@@ -1308,8 +1313,8 @@ IF ( LLOBSTROUT ) THEN
               ENDIF
             ENDDO
           ENDDO
-!$OMP END PARALLEL DO
         ENDDO
+!$OMP END PARALLEL DO
 
 
 !       NORTH-WEST-SOUTH-EAST OBSTRUCTIONS (for IPROPAGS = 1)
@@ -1320,14 +1325,14 @@ IF ( LLOBSTROUT ) THEN
         CALL REPORT_TIMING('Obstruction east-west', ITIMER_OBSTRUCTION)
         WRITE(IU06,*) 'CREATE NORTH-WEST-SOUTH-EAST OBSTRUCTIONS '
 
-!       first search north-south
-        DO IS=1,2
+!       Compute both component scans at each sea point before averaging.
 !$OMP PARALLEL DO SCHEDULE(DYNAMIC,1) &
-!$OMP& PRIVATE(K,KT,KB,STEPT,STEPB,XLATT,XLATB,ILATT,ILATB,IX) &
+!$OMP& PRIVATE(K,IS,KT,KB,STEPT,STEPB,XLATT,XLATB,ILATT,ILATB,IX) &
 !$OMP& PRIVATE(XLON,XLONL,XLONR,ILONL,ILONR,NOBSTRCT,NBLOCKLAND) &
-!$OMP& PRIVATE(I,NIOBSLON,LLAND,LREALLAND,J,LNSW,L1ST) &
-!$OMP& PRIVATE(NTOTPTS)
-          DO K=1,NGY
+!$OMP& PRIVATE(I,NIOBSLON,NIOBSLAT,LLAND,LREALLAND,J,LNSW,L1ST) &
+!$OMP& PRIVATE(NTOTPTS,ITEMPEW,XX,ILATTNS,ILATBNS,ILATTEW,ILATBEW)
+        DO K=1,NGY
+          DO IS=1,2
             IF (IS == 1) THEN
               KT=K
               KB=K-1
@@ -1347,8 +1352,27 @@ IF ( LLOBSTROUT ) THEN
             ILATB = MAX(1,MIN(ILATB,ILAT))
             IF (ILATB == ILAT+1) ILATB=ILAT
 
+            ILATTNS=ILATT
+            ILATBNS=ILATB
+            XLATT=XLAT(K)+(IS-1)*DXDELLA
+            XLATB=XLAT(K)-(2-IS)*DXDELLA
+            IF ( DXDELLA < 0.125_JWRU) THEN
+              ILATTEW = INT((90.0_JWRU- XLATT)*INVRES) + 1
+              ILATBEW = INT((90.0_JWRU- XLATB)*INVRES) + 2
+            ELSE
+!             It was decided to not correct the double counting for low resolution (should be removed in future)
+              ILATTEW = NINT((90.0_JWRU- XLATT)*INVRES) + 1
+              ILATBEW = NINT((90.0_JWRU- XLATB)*INVRES) + 1
+            ENDIF
+            ILATTEW = MAX(1,MIN(ILATTEW,ILAT))
+            ILATBEW = MAX(1,MIN(ILATBEW,ILAT))
+            IF (ILATBEW == ILAT+1) ILATBEW=ILAT
+
             DO IX=1,NLONRGG(K)
               IF (LLSM(IX,K)) THEN
+!               First search north-south.
+                ILATT=ILATTNS
+                ILATB=ILATBNS
                 XLON=DAMOWEP + REAL(IX-1,JWRU)*ZDELLO(K)
                 XLONL=XLON -(IS-1)*DXDELLA
                 IF (XLONL > 180._JWRU) THEN
@@ -1461,37 +1485,9 @@ IF ( LLOBSTROUT ) THEN
                   IOBSRLAT(IX,K,IS) = NINT((1._JWRU-REAL(NOBSTRCT,JWRU)/NTOTPTS)*NOOBSTRT) 
                 ENDIF
 
-              ENDIF
-            ENDDO
-
-          ENDDO
-!$OMP END PARALLEL DO
-        ENDDO
-
-!       then search east-west and average 
-        DO IS=1,2
-!$OMP PARALLEL DO SCHEDULE(DYNAMIC,1) &
-!$OMP& PRIVATE(K,XLATT,XLATB,ILATT,ILATB,IX) &
-!$OMP& PRIVATE(XLON,XLONL,XLONR,ILONL,ILONR,NOBSTRCT,NBLOCKLAND) &
-!$OMP& PRIVATE(J,NIOBSLAT,LLAND,LREALLAND,I,LNSW,L1ST) &
-!$OMP& PRIVATE(NTOTPTS,ITEMPEW,XX)
-          DO K=1,NGY
-            XLATT=XLAT(K)+(IS-1)*DXDELLA
-            XLATB=XLAT(K)-(2-IS)*DXDELLA
-            IF ( DXDELLA < 0.125_JWRU) THEN
-              ILATT = INT((90.0_JWRU- XLATT)*INVRES) + 1
-              ILATB = INT((90.0_JWRU- XLATB)*INVRES) + 2
-            ELSE
-!             It was decided to not correct the double counting for low resolution (should be removed in future)
-              ILATT = NINT((90.0_JWRU- XLATT)*INVRES) + 1
-              ILATB = NINT((90.0_JWRU- XLATB)*INVRES) + 1
-            ENDIF
-            ILATT = MAX(1,MIN(ILATT,ILAT))
-            ILATB = MAX(1,MIN(ILATB,ILAT))
-            IF (ILATB == ILAT+1) ILATB=ILAT
-
-            DO IX=1,NLONRGG(K)
-              IF (LLSM(IX,K)) THEN
+!               Then search east-west and average at the same sea point.
+                ILATT=ILATTEW
+                ILATB=ILATBEW
                 XLON=DAMOWEP + REAL(IX-1,JWRU)*ZDELLO(K)
                 IF (IS == 1) THEN
                   XLONL=XLON + RESOL
@@ -1606,8 +1602,8 @@ IF ( LLOBSTROUT ) THEN
               ENDIF
             ENDDO
           ENDDO
-!$OMP END PARALLEL DO
         ENDDO
+!$OMP END PARALLEL DO
 
 
 !       SOUTH-WEST-NORTH-EAST OBSTRUCTIONS (for IPROPAGS = 1)
@@ -1618,14 +1614,14 @@ IF ( LLOBSTROUT ) THEN
         CALL REPORT_TIMING('Obstruction northwest-southeast', ITIMER_OBSTRUCTION)
         WRITE(IU06,*) 'CREATE SOUTH-WEST-NORTH-EAST OBSTRUCTIONS '
 
-!       first search north-south
-        DO IS=1,2
+!       Compute both component scans at each sea point before averaging.
 !$OMP PARALLEL DO SCHEDULE(DYNAMIC,1) &
-!$OMP& PRIVATE(K,KT,KB,STEPT,STEPB,XLATT,XLATB,ILATT,ILATB,IX) &
+!$OMP& PRIVATE(K,IS,KT,KB,STEPT,STEPB,XLATT,XLATB,ILATT,ILATB,IX) &
 !$OMP& PRIVATE(XLON,XLONL,XLONR,ILONL,ILONR,NOBSTRCT,NBLOCKLAND) &
-!$OMP& PRIVATE(I,NIOBSLON,LLAND,LREALLAND,J,LNSW,L1ST) &
-!$OMP& PRIVATE(NTOTPTS)
-          DO K=1,NGY
+!$OMP& PRIVATE(I,NIOBSLON,NIOBSLAT,LLAND,LREALLAND,J,LNSW,L1ST) &
+!$OMP& PRIVATE(NTOTPTS,ITEMPEW,XX,ILATTNS,ILATBNS,ILATTEW,ILATBEW)
+        DO K=1,NGY
+          DO IS=1,2
             IF (IS == 1) THEN
               KT=K
               KB=K-1
@@ -1645,8 +1641,27 @@ IF ( LLOBSTROUT ) THEN
             ILATB = MAX(1,MIN(ILATB,ILAT))
             IF (ILATB == ILAT+1) ILATB=ILAT
 
+            ILATTNS=ILATT
+            ILATBNS=ILATB
+            XLATT=XLAT(K)+(IS-1)*DXDELLA
+            XLATB=XLAT(K)-(2-IS)*DXDELLA
+            IF ( DXDELLA < 0.125_JWRU) THEN
+              ILATTEW = INT((90.0_JWRU- XLATT)*INVRES) + 1
+              ILATBEW = INT((90.0_JWRU- XLATB)*INVRES) + 2
+            ELSE
+!             It was decided to not correct the double counting for low resolution (should be removed in future)
+              ILATTEW = NINT((90.0_JWRU- XLATT)*INVRES) + 1
+              ILATBEW = NINT((90.0_JWRU- XLATB)*INVRES) + 1
+            ENDIF
+            ILATTEW = MAX(1,MIN(ILATTEW,ILAT))
+            ILATBEW = MAX(1,MIN(ILATBEW,ILAT))
+            IF (ILATBEW == ILAT+1) ILATBEW=ILAT
+
             DO IX=1,NLONRGG(K)
               IF (LLSM(IX,K)) THEN
+!               First search north-south.
+                ILATT=ILATTNS
+                ILATB=ILATBNS
                 XLON=DAMOWEP + REAL(IX-1,JWRU)*ZDELLO(K)
                 XLONL=XLON -(2-IS)*DXDELLA
                 IF (XLONL > 180._JWRU) THEN
@@ -1759,37 +1774,9 @@ IF ( LLOBSTROUT ) THEN
                   IOBSRLON(IX,K,IS) = NINT((1._JWRU-REAL(NOBSTRCT,JWRU)/NTOTPTS)*NOOBSTRT)
                 ENDIF
 
-              ENDIF
-            ENDDO
-
-          ENDDO
-!$OMP END PARALLEL DO
-        ENDDO
-
-!       then search east-west and average 
-        DO IS=1,2
-!$OMP PARALLEL DO SCHEDULE(DYNAMIC,1) &
-!$OMP& PRIVATE(K,XLATT,XLATB,ILATT,ILATB,IX) &
-!$OMP& PRIVATE(XLON,XLONL,XLONR,ILONL,ILONR,NOBSTRCT,NBLOCKLAND) &
-!$OMP& PRIVATE(J,NIOBSLAT,LLAND,LREALLAND,I,LNSW,L1ST) &
-!$OMP& PRIVATE(NTOTPTS,ITEMPEW,XX)
-          DO K=1,NGY
-            XLATT=XLAT(K)+(IS-1)*DXDELLA
-            XLATB=XLAT(K)-(2-IS)*DXDELLA
-            IF ( DXDELLA < 0.125_JWRU) THEN
-              ILATT = INT((90.0_JWRU- XLATT)*INVRES) + 1
-              ILATB = INT((90.0_JWRU- XLATB)*INVRES) + 2
-            ELSE
-!             It was decided to not correct the double counting for low resolution (should be removed in future)
-              ILATT = NINT((90.0_JWRU- XLATT)*INVRES) + 1
-              ILATB = NINT((90.0_JWRU- XLATB)*INVRES) + 1
-            ENDIF
-            ILATT = MAX(1,MIN(ILATT,ILAT))
-            ILATB = MAX(1,MIN(ILATB,ILAT))
-            IF (ILATB == ILAT+1) ILATB=ILAT
-
-            DO IX=1,NLONRGG(K)
-              IF (LLSM(IX,K)) THEN
+!               Then search east-west and average at the same sea point.
+                ILATT=ILATTEW
+                ILATB=ILATBEW
                 XLON=DAMOWEP + REAL(IX-1,JWRU)*ZDELLO(K)
                 IF (IS == 1) THEN
                   XLONL=XLON + RESOL
@@ -1904,8 +1891,8 @@ IF ( LLOBSTROUT ) THEN
               ENDIF
             ENDDO
           ENDDO
-!$OMP END PARALLEL DO
         ENDDO
+!$OMP END PARALLEL DO
 
 
 !       GRID CORNER POINT OBSTRUCTIONS (for IPROPAGS = 2)
@@ -1918,14 +1905,14 @@ IF ( LLOBSTROUT ) THEN
         CALL REPORT_TIMING('Obstruction southwest-northeast', ITIMER_OBSTRUCTION)
         WRITE(IU06,*) 'CREATE GRID CORNER OBSTRUCTIONS '
 
-!       first search north-south
-        DO IS=1,4
+!       Compute both component scans at each sea point before averaging.
 !$OMP PARALLEL DO SCHEDULE(DYNAMIC,1) &
-!$OMP& PRIVATE(K,KT,KB,STEPT,STEPB,XLATT,XLATB,ILATT,ILATB,IX) &
+!$OMP& PRIVATE(K,IS,KT,KB,STEPT,STEPB,XLATT,XLATB,ILATT,ILATB,IX) &
 !$OMP& PRIVATE(XLON,XLONL,XLONR,ILONL,ILONR,NOBSTRCT,NBLOCKLAND) &
-!$OMP& PRIVATE(I,NIOBSLON,LLAND,LREALLAND,J,LNSW,L1ST) &
-!$OMP& PRIVATE(NTOTPTS)
-          DO K=1,NGY
+!$OMP& PRIVATE(I,NIOBSLON,NIOBSLAT,LLAND,LREALLAND,J,LNSW,L1ST) &
+!$OMP& PRIVATE(NTOTPTS,ITEMPEW,XX,ILATTNS,ILATBNS,ILATTEW,ILATBEW)
+        DO K=1,NGY
+          DO IS=1,4
             IF (IS == 1) THEN
               KT=K+1
               KB=K
@@ -1956,8 +1943,32 @@ IF ( LLOBSTROUT ) THEN
             ILATB = MAX(1,MIN(ILATB,ILAT))
             IF (ILATB == ILAT+1) ILATB=ILAT
 
+            ILATTNS=ILATT
+            ILATBNS=ILATB
+            IF (IS == 1 .OR. IS == 4) THEN
+              XLATT=XLAT(K)+DXDELLA
+              XLATB=XLAT(K)
+            ELSE
+              XLATT=XLAT(K)
+              XLATB=XLAT(K)-DXDELLA
+            ENDIF
+            IF ( DXDELLA < 0.125_JWRU) THEN
+              ILATTEW = INT((90.0_JWRU- XLATT)*INVRES) + 1
+              ILATBEW = INT((90.0_JWRU- XLATB)*INVRES) + 2
+            ELSE
+!             It was decided to not correct the double counting for low resolution (should be removed in future)
+              ILATTEW = NINT((90.0_JWRU- XLATT)*INVRES) + 1
+              ILATBEW = NINT((90.0_JWRU- XLATB)*INVRES) + 1
+            ENDIF
+            ILATTEW = MAX(1,MIN(ILATTEW,ILAT))
+            ILATBEW = MAX(1,MIN(ILATBEW,ILAT))
+            IF (ILATBEW == ILAT+1) ILATBEW=ILAT
+
             DO IX=1,NLONRGG(K)
               IF (LLSM(IX,K)) THEN
+!               First search north-south.
+                ILATT=ILATTNS
+                ILATB=ILATBNS
                 XLON=DAMOWEP + REAL(IX-1,JWRU)*ZDELLO(K)
                 XLONL=XLON -((IS-1)/2)*ZDELLO(K)
                 IF (XLONL > 180._JWRU) THEN
@@ -2072,42 +2083,9 @@ IF ( LLOBSTROUT ) THEN
                   IOBSCOR(IX,K,IS) = MAX(IOBSCOR(IX,K,IS), 0)
                 ENDIF
 
-              ENDIF
-            ENDDO
-
-          ENDDO
-!$OMP END PARALLEL DO
-        ENDDO
-
-!       then search east-west and average 
-        DO IS=1,4
-!$OMP PARALLEL DO SCHEDULE(DYNAMIC,1) &
-!$OMP& PRIVATE(K,XLATT,XLATB,ILATT,ILATB,IX) &
-!$OMP& PRIVATE(XLON,XLONL,XLONR,ILONL,ILONR,NOBSTRCT,NBLOCKLAND) &
-!$OMP& PRIVATE(J,NIOBSLAT,LLAND,LREALLAND,I,LNSW,L1ST) &
-!$OMP& PRIVATE(NTOTPTS,ITEMPEW,XX)
-          DO K=1,NGY
-            IF (IS == 1 .OR. IS == 4) THEN
-              XLATT=XLAT(K)+DXDELLA
-              XLATB=XLAT(K)
-            ELSE
-              XLATT=XLAT(K)
-              XLATB=XLAT(K)-DXDELLA
-            ENDIF
-            IF ( DXDELLA < 0.125_JWRU) THEN
-              ILATT = INT((90.0_JWRU- XLATT)*INVRES) + 1
-              ILATB = INT((90.0_JWRU- XLATB)*INVRES) + 2
-            ELSE
-!             It was decided to not correct the double counting for low resolution (should be removed in future)
-              ILATT = NINT((90.0_JWRU- XLATT)*INVRES) + 1
-              ILATB = NINT((90.0_JWRU- XLATB)*INVRES) + 1
-            ENDIF
-            ILATT = MAX(1,MIN(ILATT,ILAT))
-            ILATB = MAX(1,MIN(ILATB,ILAT))
-            IF (ILATB == ILAT+1) ILATB=ILAT
-
-            DO IX=1,NLONRGG(K)
-              IF (LLSM(IX,K)) THEN
+!               Then search east-west and average at the same sea point.
+                ILATT=ILATTEW
+                ILATB=ILATBEW
                 XLON=DAMOWEP + REAL(IX-1,JWRU)*ZDELLO(K)
                 IF (IS == 1 .OR. IS == 2) THEN
                   XLONL=XLON + RESOL
@@ -2223,8 +2201,8 @@ IF ( LLOBSTROUT ) THEN
               ENDIF
             ENDDO
           ENDDO
-!$OMP END PARALLEL DO
         ENDDO
+!$OMP END PARALLEL DO
 
         CALL REPORT_TIMING('Obstruction corners', ITIMER_OBSTRUCTION)
         ENDIF ! end if xdella too small, do not compute obstructions
