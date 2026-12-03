@@ -157,7 +157,7 @@ WAM_TOPO=v${ecwam_bathymetry_version}/bathymetry_dp_${wamresol}_nfre${wamnfre}_$
 
 subgrid_files=()
 for ip in 0 1 2; do
-   subgrid_files+=(v${ecwam_bathymetry_version}/wam_grib_subgrid_dp_${wamresol}_${ip}_${wamnfre}_${wambathy}_${md5})
+  subgrid_files+=(v${ecwam_bathymetry_version}/wam_grib_subgrid_dp_${wamresol}_${ip}_${wamnfre}_${wambathy}_${md5})
 done
 
 grid_files_found=true
@@ -186,7 +186,7 @@ else
 
   subgrid_files=()
   for ip in 0 1 2; do
-     subgrid_files+=(v${ecwam_bathymetry_version}/wam_grib_subgrid_${prec}_${wamresol}_${ip}_${wamnfre}_${wambathy}_${md5})
+    subgrid_files+=(v${ecwam_bathymetry_version}/wam_grib_subgrid_${prec}_${wamresol}_${ip}_${wamnfre}_${wambathy}_${md5})
   done
 
   if [[ $wambathy = "ETOPO1" ]] ; then
