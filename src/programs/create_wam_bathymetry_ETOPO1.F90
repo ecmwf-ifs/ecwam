@@ -99,6 +99,7 @@ PROGRAM CREATE_BATHY_ETOPO1
       USE YOWMAP   , ONLY : IPER, IRGG, IQGAUSS, NGX, NGY, NLONRGG, CLDOMAIN,    &
      &                      AMOWEP , AMOSOP , AMOEAP , AMONOP , XDELLA,  XDELLO, &
      &                      DAMOWEP, DAMOSOP, DAMOEAP, DAMONOP, DXDELLA, DXDELLO
+      USE YOWMPP   , ONLY : NPRECI
       USE YOWPARAM , ONLY : NANG, NFRE_RED
       USE YOWPCONS , ONLY : PI, ZPI, G, ZMISS
       USE YOWSTAT  , ONLY : MARSTYPE ,YCLASS   ,YEXPVER  ,           &
@@ -106,8 +107,11 @@ PROGRAM CREATE_BATHY_ETOPO1
      &                      IREFDATE ,ISTREAM  ,NLOCGRB
       USE YOWUBUF  , ONLY : NPROPAGS, NANG_OBS, KTOIS, KTOOBSTRUCT
       USE YOWUNIT  , ONLY : IU08
+      USE OML_MOD  , ONLY : OML_MY_THREAD, OML_MAX_THREADS
 
-      USE YOWGRIB  , ONLY : IGRIB_OPEN_FILE, IGRIB_CLOSE_FILE
+      USE YOWGRIB  , ONLY : IGRIB_OPEN_FILE, IGRIB_CLOSE_FILE, JPKSIZE_T, &
+         &                     IGRIB_GET_MESSAGE_SIZE, IGRIB_GET_MESSAGE, &
+         &                     IGRIB_WRITE_BYTES, IGRIB_RELEASE
 
 ! ----------------------------------------------------------------------
 
@@ -120,7 +124,23 @@ PROGRAM CREATE_BATHY_ETOPO1
 #include "ktoobs.intfb.h"
 #include "mfr.intfb.h"
 #include "preset_wgrib_template.intfb.h"
-#include "wgribenout.intfb.h"
+#include "wgribencode_model.intfb.h"
+
+!     Encoded GRIB message: WORDS holds the message, BYTES its length in bytes
+      TYPE :: OBSTRUCTION_GRIB_MESSAGE
+        INTEGER(KIND=JWIM), ALLOCATABLE :: WORDS(:)
+        INTEGER(KIND=JPKSIZE_T) :: BYTES
+      END TYPE OBSTRUCTION_GRIB_MESSAGE
+
+!     Encoded obstruction messages of the current frequency, per direction and propagation scheme (NANG,0:NPROPAGS)
+      TYPE(OBSTRUCTION_GRIB_MESSAGE), ALLOCATABLE :: YGRIB_MESSAGES(:,:)
+
+!     GRIB messages are only encoded concurrently if ecCodes was built thread-safe
+#ifdef ECWAM_ECCODES_THREADSAFE
+      LOGICAL, PARAMETER :: LLGRIB_THREADSAFE = .TRUE.
+#else
+      LOGICAL, PARAMETER :: LLGRIB_THREADSAFE = .FALSE.
+#endif
 
 !!    Parameters that can be adapted to tune the mean bathymetry
 !!    **********************************************************
@@ -169,7 +189,7 @@ PROGRAM CREATE_BATHY_ETOPO1
       INTEGER(KIND=JWIM), PARAMETER :: NOOBSTRT=1000
 
       INTEGER(KIND=JWIM) :: IU01, IU06, IUGRD, IUNIT
-      INTEGER(KIND=JWIM) :: I, J, IJ, K, KSN, KNS, M, IANG, IP
+      INTEGER(KIND=JWIM) :: I, J, IJ, K, KSN, M, IANG, IP
       INTEGER(KIND=JWIM) :: ISPECTRUNC
       INTEGER(KIND=JWIM) :: NLANDCENTREPM, NLANDCENTREMAX, NLANDCENTRE, NIOBSLAT
       INTEGER(KIND=JWIM) :: NSEA, NLAND, NSEASH
@@ -179,10 +199,13 @@ PROGRAM CREATE_BATHY_ETOPO1
       INTEGER(KIND=JWIM) :: IX, IXLP, NJM, NJP, NIM, NIP, IH
       INTEGER(KIND=JWIM) :: II, JJ, IK, NPTS, IDPT
       INTEGER(KIND=JWIM) :: ITEMPEW
-      INTEGER(KIND=JWIM) :: IS, KT, KB, IOBSRT
+      INTEGER(KIND=JWIM) :: IS, KT, KB
       INTEGER(KIND=JWIM) :: NOBSTRCT, NIOBSLON, NBLOCKLAND, NTOTPTS
       INTEGER(KIND=JWIM) :: INVRES
-      INTEGER(KIND=JWIM) :: ITABLE, IPARAM, IZLEV, IFCST, ITEST, ITMIN, ITMAX
+!     NJOBS distinct GRIB messages to encode per frequency, job IJOB being
+!     direction IJOBANG(IJOB) for propagation scheme IJOBIP(IJOB)
+      INTEGER(KIND=JWIM) :: IJOB, NJOBS
+      INTEGER(KIND=JWIM), ALLOCATABLE, DIMENSION(:) :: IJOBANG, IJOBIP
       INTEGER(KIND=INT64) :: ITIMER_START, ITIMER_PHASE, ITIMER_RATE
       INTEGER(KIND=INT64) :: ITIMER_OBSTRUCTION
 
@@ -221,14 +244,14 @@ PROGRAM CREATE_BATHY_ETOPO1
 
 
       REAL(KIND=JWRB) :: PRPLRADI, ZCONV, FR1, OMEGA, DEPTH
-      REAL(KIND=JWRB), ALLOCATABLE, DIMENSION(:,:) :: FIELD  !!! because it will be used for grib encoding,
-                                                             !!! it needs to be defined from North to South
+!     Per-thread GRIB encoding work space FIELD(:,:,ITHREAD)
+      REAL(KIND=JWRB), ALLOCATABLE, DIMENSION(:,:,:) :: FIELD  !!! because it will be used for grib encoding,
+                                                               !!! it needs to be defined from North to South
       CHARACTER(LEN=  1) :: C1
       CHARACTER(LEN=  2) :: CFR
       CHARACTER(LEN=  5) :: CWAMRESOL
       CHARACTER(LEN=  5) :: CX
       CHARACTER(LEN= 11) :: FORMAT
-      CHARACTER(LEN= 14) :: CDATE
       CHARACTER(LEN= 32) :: FILENM
       CHARACTER(LEN= 72) :: LOCATION(NREF)
       CHARACTER(LEN=144) :: CLINE, FILENAME
@@ -848,7 +871,18 @@ IF ( LLOBSTROUT ) THEN
       ALLOCATE(IOBSCOR(NGX,NGY,4))
       ALLOCATE(IOBSRLAT(NGX,NGY,2))
       ALLOCATE(IOBSRLON(NGX,NGY,2))
-      ALLOCATE(FIELD(NGX,NGY))
+      ALLOCATE(YGRIB_MESSAGES(NANG,0:NPROPAGS))
+      ALLOCATE(IJOBANG(NANG*(NPROPAGS+1)))
+      ALLOCATE(IJOBIP(NANG*(NPROPAGS+1)))
+!     Points beyond NLONRGG(K) are never written, so they remain ZMISS
+      IF (LLGRIBOUT) THEN
+        IF (LLGRIB_THREADSAFE) THEN
+          ALLOCATE(FIELD(NGX,NGY,OML_MAX_THREADS()))
+        ELSE
+          ALLOCATE(FIELD(NGX,NGY,1))
+        ENDIF
+        FIELD(:,:,:) = ZMISS
+      ENDIF
 
       WRITE(1,'(I4)') NFRE_RED
 
@@ -871,7 +905,6 @@ IF ( LLOBSTROUT ) THEN
       IOBSCOR(:,:,:)  = NOOBSTRT 
       IOBSRLAT(:,:,:) = NOOBSTRT 
       IOBSRLON(:,:,:) = NOOBSTRT
-      FIELD(:,:) = ZMISS 
       LLSM(:,:) = .FALSE.
       ILSM(:,:) = 0 
 
@@ -883,8 +916,8 @@ IF ( LLOBSTROUT ) THEN
 !     -------------------------
 
       DO M=1,NFRE_RED
-    WRITE(IU06,*) 'OBSTRUCTION FREQUENCY ', M
-    CALL SYSTEM_CLOCK(COUNT=ITIMER_OBSTRUCTION)
+        WRITE(IU06,*) 'OBSTRUCTION FREQUENCY ', M
+        CALL SYSTEM_CLOCK(COUNT=ITIMER_OBSTRUCTION)
 
 !!!!    COMPUTE THE OBSTRUCTIONS ONLY WHEN IT IS MEANINGFUL
         IF (DXDELLA <= 2.0_JWRU*RESOL ) THEN
@@ -2410,106 +2443,42 @@ IF ( LLOBSTROUT ) THEN
           CALL KTOOBS(IU06)
 
 
-          DO IP = 0, NPROPAGS 
+!         Encode each distinct message once, possibly concurrently, then
+!         write all messages serially in the original order.
+          NJOBS = 0
+          DO IP = 0, NPROPAGS
             DO IANG = 1, NANG
-
-              IS = KTOIS(IANG,IP)
-
-              IF ( IS > 0 .AND. LLOBSTRON ) THEN
-                IOBSRT = KTOOBSTRUCT(IANG,IP) 
-                SELECT CASE(IOBSRT)
-
-                CASE(1)
-!$OMP PARALLEL DO SCHEDULE(DYNAMIC,1) PRIVATE(K,KNS,IX)
-                  DO K=1,NGY
-                    KNS=NGY-K+1
-                    DO IX=1,NLONRGG(K)
-                      FIELD(IX,KNS) = REAL(ILSM(IX,K)*IOBSLAT(IX,K,IS),JWRB) * ZCONV  + (1-ILSM(IX,K))*ZMISS
-                    ENDDO
-                  ENDDO
-!$OMP END PARALLEL DO
-
-                CASE(2)
-!$OMP PARALLEL DO SCHEDULE(DYNAMIC,1) PRIVATE(K,KNS,IX)
-                  DO K=1,NGY
-                    KNS=NGY-K+1
-                    DO IX=1,NLONRGG(K)
-                      FIELD(IX,KNS) = REAL(ILSM(IX,K)*IOBSLON(IX,K,IS),JWRB) * ZCONV  + (1-ILSM(IX,K))*ZMISS
-                    ENDDO
-                  ENDDO
-!$OMP END PARALLEL DO
-
-                CASE(3)
-!$OMP PARALLEL DO SCHEDULE(DYNAMIC,1) PRIVATE(K,KNS,IX)
-                  DO K=1,NGY
-                    KNS=NGY-K+1
-                    DO IX=1,NLONRGG(K)
-                      FIELD(IX,KNS) = REAL(ILSM(IX,K)*IOBSRLAT(IX,K,IS),JWRB) * ZCONV  + (1-ILSM(IX,K))*ZMISS
-                    ENDDO
-                  ENDDO
-!$OMP END PARALLEL DO
-
-                CASE(4)
-!$OMP PARALLEL DO SCHEDULE(DYNAMIC,1) PRIVATE(K,KNS,IX)
-                  DO K=1,NGY
-                    KNS=NGY-K+1
-                    DO IX=1,NLONRGG(K)
-                      FIELD(IX,KNS) = REAL(ILSM(IX,K)*IOBSRLON(IX,K,IS),JWRB) * ZCONV  + (1-ILSM(IX,K))*ZMISS
-                    ENDDO
-                  ENDDO
-!$OMP END PARALLEL DO
-
-                CASE(5)
-!$OMP PARALLEL DO SCHEDULE(DYNAMIC,1) PRIVATE(K,KNS,IX)
-                  DO K=1,NGY
-                    KNS=NGY-K+1
-                    DO IX=1,NLONRGG(K)
-                      FIELD(IX,KNS) = REAL(ILSM(IX,K)*IOBSCOR(IX,K,IS),JWRB) * ZCONV  + (1-ILSM(IX,K))*ZMISS
-                    ENDDO
-                  ENDDO
-!$OMP END PARALLEL DO
-
-                END SELECT
-
-              ELSEIF ( IS <= 0 ) THEN
-!$OMP PARALLEL DO SCHEDULE(DYNAMIC,1) PRIVATE(K,KNS,IX)
-                DO K=1,NGY
-                  KNS=NGY-K+1
-                  DO IX=1,NLONRGG(K)
-                    FIELD(IX,KNS) = ZMISS
-                  ENDDO
-                ENDDO
-!$OMP END PARALLEL DO
-
-              ELSE
-!$OMP PARALLEL DO SCHEDULE(DYNAMIC,1) PRIVATE(K,KNS,IX)
-                DO K=1,NGY
-                  KNS=NGY-K+1
-                  DO IX=1,NLONRGG(K)
-                    FIELD(IX,KNS) = 1.0_JWRB
-                  ENDDO
-                ENDDO
-!$OMP END PARALLEL DO
-
-
-              ENDIF 
-
-              ITEST = 0
-              ITABLE=140
-              IPARAM=KPARAM_SUBGRIG !! use the parameter id of the model bathymetry to insure the same interpolation method between the 2
-              IZLEV=0
-              ITMIN=0
-              ITMAX=0
-              CDATE=CDATECLIM
-              IFCST=0
-
-
-              CALL WGRIBENOUT(IU06, ITEST, NGX, NGY, FIELD,                   &
-     &                        ITABLE, IPARAM, IZLEV, ITMIN, ITMAX, IANG , M,  &
-     &                        CDATE, IFCST, MARSTYPE, LFDB, IU08(IP))
-
+              IF (IP == 0 .OR. KTOIS(IANG,IP) /= KTOIS(IANG,0) .OR. &
+     &            KTOOBSTRUCT(IANG,IP) /= KTOOBSTRUCT(IANG,0)) THEN
+                NJOBS = NJOBS + 1
+                IJOBANG(NJOBS) = IANG
+                IJOBIP(NJOBS) = IP
+              ENDIF
             ENDDO
           ENDDO
+
+!$OMP PARALLEL DO IF(LLGRIB_THREADSAFE) SCHEDULE(DYNAMIC,1) PRIVATE(IJOB)
+          DO IJOB = 1, NJOBS
+            CALL ENCODE_OBSTRUCTION_MESSAGE(IJOBANG(IJOB), IJOBIP(IJOB), M, &
+     &                                      FIELD(:,:,OML_MY_THREAD()), &
+     &                                      YGRIB_MESSAGES(IJOBANG(IJOB),IJOBIP(IJOB)))
+          ENDDO
+!$OMP END PARALLEL DO
+
+          CALL REPORT_TIMING('Obstruction output encoding', ITIMER_OBSTRUCTION)
+
+          DO IP = 0, NPROPAGS
+            DO IANG = 1, NANG
+              IF (IP == 0 .OR. KTOIS(IANG,IP) /= KTOIS(IANG,0) .OR. &
+     &            KTOOBSTRUCT(IANG,IP) /= KTOOBSTRUCT(IANG,0)) THEN
+                CALL IGRIB_WRITE_BYTES(IU08(IP),YGRIB_MESSAGES(IANG,IP)%WORDS,YGRIB_MESSAGES(IANG,IP)%BYTES)
+              ELSE
+                CALL IGRIB_WRITE_BYTES(IU08(IP),YGRIB_MESSAGES(IANG,0)%WORDS,YGRIB_MESSAGES(IANG,0)%BYTES)
+              ENDIF
+            ENDDO
+          ENDDO
+
+          CALL REPORT_TIMING('Obstruction output writing', ITIMER_OBSTRUCTION)
 
         ELSE
 !         BINARY OUTPUT
@@ -2554,11 +2523,16 @@ IF ( LLOBSTROUT ) THEN
             ENDDO
           ENDDO
 
+          CALL REPORT_TIMING('Obstruction output', ITIMER_OBSTRUCTION)
+
         ENDIF  ! LLGRIBOUT
 
-        CALL REPORT_TIMING('Obstruction output', ITIMER_OBSTRUCTION)
       ENDDO ! END LOOP ON FREQUENCIES
 
+      DEALLOCATE(YGRIB_MESSAGES)
+      DEALLOCATE(IJOBANG)
+      DEALLOCATE(IJOBIP)
+      IF (ALLOCATED(FIELD)) DEALLOCATE(FIELD)
 
       IF ( LLGRIBOUT ) THEN
         DO IP = 0, NPROPAGS 
@@ -2715,6 +2689,74 @@ CONTAINS
           PLAT=REAL(SIGN(IROUNDED,INUMERATOR),JWRU)/REAL(ISCALE,JWRU)
         ENDIF
       END FUNCTION ETOPO1_LATITUDE
+
+!     Encode the obstruction field for direction KANG and propagation scheme
+!     KP into YDMSG. PFIELD is work space; points beyond NLONRGG must be ZMISS.
+!     Called concurrently from an OpenMP region, so must only update its arguments.
+      SUBROUTINE ENCODE_OBSTRUCTION_MESSAGE(KANG, KP, KFRE, PFIELD, YDMSG)
+        INTEGER(KIND=JWIM), INTENT(IN) :: KANG, KP, KFRE    ! direction, propagation scheme, frequency
+        REAL(KIND=JWRB), INTENT(INOUT) :: PFIELD(NGX,NGY)   ! work space, north to south
+        TYPE(OBSTRUCTION_GRIB_MESSAGE), INTENT(INOUT) :: YDMSG ! encoded message
+        INTEGER(KIND=JWIM) :: IS_LOC    ! obstruction component index (KTOIS)
+        INTEGER(KIND=JWIM) :: IHANDLE   ! ecCodes handle, released before return
+
+        IS_LOC = KTOIS(KANG,KP)
+
+        IF ( IS_LOC > 0 .AND. LLOBSTRON ) THEN
+          SELECT CASE(KTOOBSTRUCT(KANG,KP))
+          CASE(1)
+            CALL FILL_OBSTRUCTION_FIELD(IOBSLAT(:,:,IS_LOC), PFIELD)
+          CASE(2)
+            CALL FILL_OBSTRUCTION_FIELD(IOBSLON(:,:,IS_LOC), PFIELD)
+          CASE(3)
+            CALL FILL_OBSTRUCTION_FIELD(IOBSRLAT(:,:,IS_LOC), PFIELD)
+          CASE(4)
+            CALL FILL_OBSTRUCTION_FIELD(IOBSRLON(:,:,IS_LOC), PFIELD)
+          CASE(5)
+            CALL FILL_OBSTRUCTION_FIELD(IOBSCOR(:,:,IS_LOC), PFIELD)
+          END SELECT
+        ELSEIF ( IS_LOC <= 0 ) THEN
+          CALL FILL_CONSTANT_FIELD(ZMISS, PFIELD)
+        ELSE
+          CALL FILL_CONSTANT_FIELD(1.0_JWRB, PFIELD)
+        ENDIF
+
+!       use the parameter id of the model bathymetry to insure the same interpolation method between the 2
+        CALL WGRIBENCODE_MODEL(IU06, 0, NGX, NGY, PFIELD, &
+     &                         140, KPARAM_SUBGRIG, 0, 0, 0, KANG, KFRE, &
+     &                         CDATECLIM, 0, MARSTYPE, IHANDLE)
+        CALL IGRIB_GET_MESSAGE_SIZE(IHANDLE,YDMSG%BYTES)
+        IF (ALLOCATED(YDMSG%WORDS)) DEALLOCATE(YDMSG%WORDS)
+        ALLOCATE(YDMSG%WORDS((YDMSG%BYTES+NPRECI-1)/NPRECI))
+        CALL IGRIB_GET_MESSAGE(IHANDLE,YDMSG%WORDS)
+        CALL IGRIB_RELEASE(IHANDLE)
+      END SUBROUTINE ENCODE_OBSTRUCTION_MESSAGE
+
+!     Convert obstruction coefficients KOBS (south to north, 0..NOOBSTRT)
+!     to PFIELD (north to south, 0..1), with ZMISS over land.
+      SUBROUTINE FILL_OBSTRUCTION_FIELD(KOBS, PFIELD)
+        INTEGER(KIND=JWIM), INTENT(IN) :: KOBS(NGX,NGY)
+        REAL(KIND=JWRB), INTENT(INOUT) :: PFIELD(NGX,NGY)
+        INTEGER(KIND=JWIM) :: K_LOC, IX_LOC
+
+        DO K_LOC=1,NGY
+          DO IX_LOC=1,NLONRGG(K_LOC)
+            PFIELD(IX_LOC,NGY-K_LOC+1) = REAL(ILSM(IX_LOC,K_LOC)*KOBS(IX_LOC,K_LOC),JWRB) * ZCONV &
+     &                                   + (1-ILSM(IX_LOC,K_LOC))*ZMISS
+          ENDDO
+        ENDDO
+      END SUBROUTINE FILL_OBSTRUCTION_FIELD
+
+!     Set all valid grid points of PFIELD to PVALUE.
+      SUBROUTINE FILL_CONSTANT_FIELD(PVALUE, PFIELD)
+        REAL(KIND=JWRB), INTENT(IN) :: PVALUE
+        REAL(KIND=JWRB), INTENT(INOUT) :: PFIELD(NGX,NGY)
+        INTEGER(KIND=JWIM) :: K_LOC
+
+        DO K_LOC=1,NGY
+          PFIELD(1:NLONRGG(K_LOC),NGY-K_LOC+1) = PVALUE
+        ENDDO
+      END SUBROUTINE FILL_CONSTANT_FIELD
 
       SUBROUTINE REPORT_TIMING(CLABEL, KTIMER_START)
         CHARACTER(LEN=*), INTENT(IN) :: CLABEL
