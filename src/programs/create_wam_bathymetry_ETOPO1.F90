@@ -33,7 +33,8 @@ PROGRAM CREATE_BATHY_ETOPO1
 
 !     INPUT FILES:
 !     -----------
-!     ETOPO1_Ice_g_int.xyz 
+!     ETOPO1_Ice_g_int.bin : HEADERLESS BIG-ENDIAN SIGNED 16-BIT DEPTHS
+!     ETOPO1_Ice_g_int.xyz : FALLBACK IF THE BINARY FILE IS ABSENT
 
 !     USER INPUT WHICH SPECIFIES WHAT CONFIGURATION IS REQUIRED
 !     input_to_wam_bathymetry...
@@ -87,6 +88,7 @@ PROGRAM CREATE_BATHY_ETOPO1
 
 !**************************************************************************
 
+      USE ISO_FORTRAN_ENV, ONLY : INT16, INT64, FILE_STORAGE_SIZE
       USE PARKIND_WAVE, ONLY : JWIM, JWRB, JWRU
 
       USE YOWCOUP  , ONLY : KCOUSTEP
@@ -97,6 +99,7 @@ PROGRAM CREATE_BATHY_ETOPO1
       USE YOWMAP   , ONLY : IPER, IRGG, IQGAUSS, NGX, NGY, NLONRGG, CLDOMAIN,    &
      &                      AMOWEP , AMOSOP , AMOEAP , AMONOP , XDELLA,  XDELLO, &
      &                      DAMOWEP, DAMOSOP, DAMOEAP, DAMONOP, DXDELLA, DXDELLO
+      USE YOWMPP   , ONLY : NPRECI
       USE YOWPARAM , ONLY : NANG, NFRE_RED
       USE YOWPCONS , ONLY : PI, ZPI, G, ZMISS
       USE YOWSTAT  , ONLY : MARSTYPE ,YCLASS   ,YEXPVER  ,           &
@@ -104,8 +107,11 @@ PROGRAM CREATE_BATHY_ETOPO1
      &                      IREFDATE ,ISTREAM  ,NLOCGRB
       USE YOWUBUF  , ONLY : NPROPAGS, NANG_OBS, KTOIS, KTOOBSTRUCT
       USE YOWUNIT  , ONLY : IU08
+      USE OML_MOD  , ONLY : OML_MY_THREAD, OML_MAX_THREADS
 
-      USE YOWGRIB  , ONLY : IGRIB_OPEN_FILE, IGRIB_CLOSE_FILE
+      USE YOWGRIB  , ONLY : IGRIB_OPEN_FILE, IGRIB_CLOSE_FILE, JPKSIZE_T, &
+         &                     IGRIB_GET_MESSAGE_SIZE, IGRIB_GET_MESSAGE, &
+         &                     IGRIB_WRITE_BYTES, IGRIB_RELEASE
 
 ! ----------------------------------------------------------------------
 
@@ -118,7 +124,28 @@ PROGRAM CREATE_BATHY_ETOPO1
 #include "ktoobs.intfb.h"
 #include "mfr.intfb.h"
 #include "preset_wgrib_template.intfb.h"
-#include "wgribenout.intfb.h"
+#include "wgribencode_model.intfb.h"
+
+!     Encoded GRIB message: WORDS holds the message, BYTES its length in bytes
+      TYPE :: OBSTRUCTION_GRIB_MESSAGE
+        INTEGER(KIND=JWIM), ALLOCATABLE :: WORDS(:)
+        INTEGER(KIND=JPKSIZE_T) :: BYTES
+      END TYPE OBSTRUCTION_GRIB_MESSAGE
+
+!     Inclusive ETOPO1 indices; ILONL > ILONR denotes a dateline crossing.
+      TYPE :: ETOPO1_WINDOW
+        INTEGER(KIND=JWIM) :: ILONL, ILONR, ILATT, ILATB
+      END TYPE ETOPO1_WINDOW
+
+!     Encoded obstruction messages of the current frequency, per direction and propagation scheme (NANG,0:NPROPAGS)
+      TYPE(OBSTRUCTION_GRIB_MESSAGE), ALLOCATABLE :: YGRIB_MESSAGES(:,:)
+
+!     GRIB messages are only encoded concurrently if ecCodes was built thread-safe
+#ifdef ECWAM_ECCODES_THREADSAFE
+      LOGICAL, PARAMETER :: LLGRIB_THREADSAFE = .TRUE.
+#else
+      LOGICAL, PARAMETER :: LLGRIB_THREADSAFE = .FALSE.
+#endif
 
 !!    Parameters that can be adapted to tune the mean bathymetry
 !!    **********************************************************
@@ -161,32 +188,45 @@ PROGRAM CREATE_BATHY_ETOPO1
 
       INTEGER(KIND=JWIM), PARAMETER :: ILON=21601
       INTEGER(KIND=JWIM), PARAMETER :: ILAT=10801
+!     Disable tile rejection to compare against the original full scans.
+      LOGICAL, PARAMETER :: LLUSE_TILES=.TRUE.
+!     Tile width in ETOPO1 samples; smaller tiles tighten rejection near shallow water.
+      INTEGER(KIND=JWIM), PARAMETER :: NTILE=8
       INTEGER(KIND=JWIM), PARAMETER :: NREF=500
       INTEGER(KIND=JWIM), PARAMETER :: NDPT=1000
 
       INTEGER(KIND=JWIM), PARAMETER :: NOOBSTRT=1000
 
       INTEGER(KIND=JWIM) :: IU01, IU06, IUGRD, IUNIT
-      INTEGER(KIND=JWIM) :: I, J, IJ, K, KSN, KNS, M, IANG, IP
+      INTEGER(KIND=JWIM) :: I, J, IJ, K, KSN, M, IANG, IP
       INTEGER(KIND=JWIM) :: ISPECTRUNC
       INTEGER(KIND=JWIM) :: NLANDCENTREPM, NLANDCENTREMAX, NLANDCENTRE, NIOBSLAT
       INTEGER(KIND=JWIM) :: NSEA, NLAND, NSEASH
       INTEGER(KIND=JWIM) :: ILONL, ILONR, ILATB, ILATT
+!     Bounds for the north-south and east-west component scans.
+      TYPE(ETOPO1_WINDOW) :: YWINDOW_NS, YWINDOW_EW
       INTEGER(KIND=JWIM) :: NTOT, ICOUNT, IC, IR
       INTEGER(KIND=JWIM) :: NREFERENCE
       INTEGER(KIND=JWIM) :: IX, IXLP, NJM, NJP, NIM, NIP, IH
       INTEGER(KIND=JWIM) :: II, JJ, IK, NPTS, IDPT
       INTEGER(KIND=JWIM) :: ITEMPEW
-      INTEGER(KIND=JWIM) :: IS, KT, KB, IOBSRT
+      INTEGER(KIND=JWIM) :: IS, KT, KB
       INTEGER(KIND=JWIM) :: NOBSTRCT, NIOBSLON, NBLOCKLAND, NTOTPTS
       INTEGER(KIND=JWIM) :: INVRES
-      INTEGER(KIND=JWIM) :: ITABLE, IPARAM, IZLEV, IFCST, ITEST, ITMIN, ITMAX
+!     NJOBS distinct GRIB messages to encode per frequency, job IJOB being
+!     direction IJOBANG(IJOB) for propagation scheme IJOBIP(IJOB)
+      INTEGER(KIND=JWIM) :: IJOB, NJOBS
+      INTEGER(KIND=JWIM), ALLOCATABLE, DIMENSION(:) :: IJOBANG, IJOBIP
+      INTEGER(KIND=INT64) :: ITIMER_START, ITIMER_PHASE, ITIMER_RATE
+      INTEGER(KIND=INT64) :: ITIMER_OBSTRUCTION
 
       INTEGER(KIND=JWIM) :: IDUM(15)
       INTEGER(KIND=JWIM), DIMENSION(NREF) :: LEVEL, NDEPTH
       INTEGER(KIND=JWIM), ALLOCATABLE, DIMENSION(:,:) :: ITHRSHOLD
       INTEGER(KIND=JWIM), ALLOCATABLE, DIMENSION(:,:) :: IBLOCKDPT
       INTEGER(KIND=JWIM), ALLOCATABLE, DIMENSION(:,:) :: IDEPTH
+!     Maximum corrected ETOPO1 elevation per tile, for conservative scan rejection.
+      INTEGER(KIND=JWIM), ALLOCATABLE, DIMENSION(:,:) :: ITILEMAX
       INTEGER(KIND=JWIM), ALLOCATABLE, DIMENSION(:,:) :: ILSM
       INTEGER(KIND=JWIM), ALLOCATABLE, DIMENSION(:,:,:) :: IOBSLAT, IOBSLON
       INTEGER(KIND=JWIM), ALLOCATABLE, DIMENSION(:,:,:) :: IOBSCOR
@@ -217,14 +257,14 @@ PROGRAM CREATE_BATHY_ETOPO1
 
 
       REAL(KIND=JWRB) :: PRPLRADI, ZCONV, FR1, OMEGA, DEPTH
-      REAL(KIND=JWRB), ALLOCATABLE, DIMENSION(:,:) :: FIELD  !!! because it will be used for grib encoding,
-                                                             !!! it needs to be defined from North to South
+!     Per-thread GRIB encoding work space FIELD(:,:,ITHREAD)
+      REAL(KIND=JWRB), ALLOCATABLE, DIMENSION(:,:,:) :: FIELD  !!! because it will be used for grib encoding,
+                                                               !!! it needs to be defined from North to South
       CHARACTER(LEN=  1) :: C1
       CHARACTER(LEN=  2) :: CFR
       CHARACTER(LEN=  5) :: CWAMRESOL
       CHARACTER(LEN=  5) :: CX
       CHARACTER(LEN= 11) :: FORMAT
-      CHARACTER(LEN= 14) :: CDATE
       CHARACTER(LEN= 32) :: FILENM
       CHARACTER(LEN= 72) :: LOCATION(NREF)
       CHARACTER(LEN=144) :: CLINE, FILENAME
@@ -232,6 +272,7 @@ PROGRAM CREATE_BATHY_ETOPO1
       LOGICAL :: LORIGINAL, LLPRINT
       LOGICAL :: LLAND, LREALLAND, L1ST, LNSW
       LOGICAL :: LLGRID
+      LOGICAL :: LLBINARY
       LOGICAL :: LLGRIBIN !! funtionality not yet fully coded
       LOGICAL :: LLOBSTROUT, LLGRIBOUT
       LOGICAL :: LLOBSTRON
@@ -239,6 +280,9 @@ PROGRAM CREATE_BATHY_ETOPO1
       LOGICAL, ALLOCATABLE, DIMENSION(:,:) :: LLSM
 
 !----------------------------------------------------------------------
+
+      CALL SYSTEM_CLOCK(COUNT=ITIMER_START, COUNT_RATE=ITIMER_RATE)
+      ITIMER_PHASE=ITIMER_START
 
       PRPLRADI=1.0_JWRB
       CALL INIWCST(PRPLRADI)
@@ -483,16 +527,18 @@ PROGRAM CREATE_BATHY_ETOPO1
       ALLOCATE(PERCENTLAND(NGX,NGY))
       ALLOCATE(PERCENTSHALLOW(NGX,NGY))
 
-      OPEN(20,FILE='ETOPO1_Ice_g_int.xyz')
+      CALL REPORT_TIMING('Initialization', ITIMER_PHASE)
 
 !     READ INPUT DATA
       NTOT=ILON*ILAT
-      DO J = 1,ILAT
-        DO I = 1,ILON
-          READ(20,*,END=101) ALON(I),ALAT(J),IDEPTH(I,J)
-        ENDDO
-      ENDDO
-101   CONTINUE
+      INQUIRE(FILE='ETOPO1_Ice_g_int.bin',EXIST=LLBINARY)
+      IF (LLBINARY) THEN
+        CALL READ_BINARY('ETOPO1_Ice_g_int.bin', IU06, ALON, ALAT, IDEPTH)
+      ELSE
+        CALL READ_ASCII('ETOPO1_Ice_g_int.xyz', IU06, ALON, ALAT, IDEPTH)
+      ENDIF
+
+      CALL REPORT_TIMING('ETOPO1 input', ITIMER_PHASE)
 
 !     OUTPUT ORIGINAL DATA SET ON SUB AREA
 
@@ -555,6 +601,8 @@ PROGRAM CREATE_BATHY_ETOPO1
       ENDDO
       CALL FLUSH(IU06)
 
+      CALL REPORT_TIMING('Source corrections and diagnostics', ITIMER_PHASE)
+
 !     COMPUTE MEAN DEPTH 
 
       DO K=1,NGY
@@ -572,6 +620,9 @@ PROGRAM CREATE_BATHY_ETOPO1
         NJP=NJP+1
       ENDIF
 
+!$OMP PARALLEL DO SCHEDULE(DYNAMIC,1) &
+!$OMP& PRIVATE(K,J,I,IX,XLON,NIM,NIP,NSEA,SEA,NLAND,XLAND,NSEASH,SEASH) &
+!$OMP& PRIVATE(JJ,II,IK,NLANDCENTRE)
       DO K=1,NGY
 !        WE ASSUME THAT WAMGRID IS ALWAYS WITHIN ETOPO1
 !        DETERMINE CLOSEST ETOPO1 J INDEX TO WAM POINT
@@ -580,6 +631,7 @@ PROGRAM CREATE_BATHY_ETOPO1
          ENDDO
          J=MIN(MAX(J,1),ILAT)
 
+         I=1
          DO IX=1,NLONRGG(K)
 
 !          ETOPO1 STARTS AT -180
@@ -589,8 +641,10 @@ PROGRAM CREATE_BATHY_ETOPO1
            ENDIF
 
 !          DETERMINE CLOSEST ETOPO1 I INDEX TO WAM POINT
-           DO I=1,ILON-1
+           IF (ALON(I) > XLON) I=1
+           DO WHILE (I < ILON)
              IF (ALON(I) <= XLON .AND. XLON < ALON(I+1) ) EXIT
+             I=I+1
            ENDDO
 
            NIM=INT(0.5_JWRU*ZDELLO(K)*REAL(INVRES,JWRU))
@@ -672,6 +726,9 @@ PROGRAM CREATE_BATHY_ETOPO1
 
          ENDDO
       ENDDO
+!$OMP END PARALLEL DO
+
+      CALL REPORT_TIMING('Mean-depth calculation', ITIMER_PHASE)
 
 !     RESET TO LAND SEA POINTS THAT ARE NOT DEEP ENOUGH
       NPTS=0
@@ -815,6 +872,8 @@ PROGRAM CREATE_BATHY_ETOPO1
 
 
 
+CALL REPORT_TIMING('Depth postprocessing and output', ITIMER_PHASE)
+
 IF ( LLOBSTROUT ) THEN
 
 !     CREATE OBSTRUCTIONS COEFFICIENTS:
@@ -825,7 +884,18 @@ IF ( LLOBSTROUT ) THEN
       ALLOCATE(IOBSCOR(NGX,NGY,4))
       ALLOCATE(IOBSRLAT(NGX,NGY,2))
       ALLOCATE(IOBSRLON(NGX,NGY,2))
-      ALLOCATE(FIELD(NGX,NGY))
+      ALLOCATE(YGRIB_MESSAGES(NANG,0:NPROPAGS))
+      ALLOCATE(IJOBANG(NANG*(NPROPAGS+1)))
+      ALLOCATE(IJOBIP(NANG*(NPROPAGS+1)))
+!     Points beyond NLONRGG(K) are never written, so they remain ZMISS
+      IF (LLGRIBOUT) THEN
+        IF (LLGRIB_THREADSAFE) THEN
+          ALLOCATE(FIELD(NGX,NGY,OML_MAX_THREADS()))
+        ELSE
+          ALLOCATE(FIELD(NGX,NGY,1))
+        ENDIF
+        FIELD(:,:,:) = ZMISS
+      ENDIF
 
       WRITE(1,'(I4)') NFRE_RED
 
@@ -848,18 +918,32 @@ IF ( LLOBSTROUT ) THEN
       IOBSCOR(:,:,:)  = NOOBSTRT 
       IOBSRLAT(:,:,:) = NOOBSTRT 
       IOBSRLON(:,:,:) = NOOBSTRT
-      FIELD(:,:) = ZMISS 
       LLSM(:,:) = .FALSE.
       ILSM(:,:) = 0 
 
       ZCONV = 1.0_JWRU/REAL(NOOBSTRT,JWRB)
 
+      IF (LLUSE_TILES .AND. DXDELLA > 2.0_JWRU*RESOL) THEN
+        CALL SYSTEM_CLOCK(COUNT=ITIMER_OBSTRUCTION)
+        ALLOCATE(ITILEMAX((ILON+NTILE-1)/NTILE,(ILAT+NTILE-1)/NTILE))
+!$OMP PARALLEL DO PRIVATE(I,J)
+        DO J=1,SIZE(ITILEMAX,2)
+          DO I=1,SIZE(ITILEMAX,1)
+            ITILEMAX(I,J)=MAXVAL(IDEPTH((I-1)*NTILE+1:MIN(I*NTILE,ILON), &
+     &                                 (J-1)*NTILE+1:MIN(J*NTILE,ILAT)))
+          ENDDO
+        ENDDO
+!$OMP END PARALLEL DO
+        CALL REPORT_TIMING('Obstruction tile index', ITIMER_OBSTRUCTION)
+      ENDIF
 
 
 !     LOOP OVER ALL FREQUENCIES
 !     -------------------------
 
       DO M=1,NFRE_RED
+        WRITE(IU06,*) 'OBSTRUCTION FREQUENCY ', M
+        CALL SYSTEM_CLOCK(COUNT=ITIMER_OBSTRUCTION)
 
 !!!!    COMPUTE THE OBSTRUCTIONS ONLY WHEN IT IS MEANINGFUL
         IF (DXDELLA <= 2.0_JWRU*RESOL ) THEN
@@ -887,6 +971,8 @@ IF ( LLOBSTROUT ) THEN
 !       EXCEPT IF WAM DEPTH OF THE SAME ORDER OF MAGITUDE (.NOT. LLEXCLTHRSHOLD) .
 !       ALSO COMPUTE THE DEPTH THAT IS CONSIDERED TO BE FULLY BLOCKING AS IF IT WAS LAND (IBLOCKDPT).
 !       ALSO SET THE LAND SEA MASK
+!$OMP PARALLEL DO SCHEDULE(DYNAMIC,1) &
+!$OMP& PRIVATE(K,IX,XX,RR,XKEXTHRS,ALPR,REXCLTHRSHOLD)
         DO K=1,NGY
           DO IX=1,NLONRGG(K)
             IF (WAMDEPTH(IX,K) < 0.0_JWRU) THEN
@@ -903,6 +989,7 @@ IF ( LLOBSTROUT ) THEN
             ENDIF
           ENDDO
         ENDDO
+!$OMP END PARALLEL DO
 
 
 !       NORTH-SOUTH OBSTRUCTIONS
@@ -910,15 +997,16 @@ IF ( LLOBSTROUT ) THEN
 !       LOOP OVER ADEVECTION DIRECTIONS
 !       IS=1 is for the south-north advection
 !       IS=2 is for the north-south advection
+        CALL REPORT_TIMING('Obstruction thresholds', ITIMER_OBSTRUCTION)
         WRITE(IU06,*) 'CREATE NORTH-SOUTH OBSTRUCTIONS '
-        DO IS=1,2
 !$OMP PARALLEL DO SCHEDULE(DYNAMIC,1) &
-!$OMP& PRIVATE(K,KT,KB,STEPT,STEPB,XLATT,XLATB,ILATT,ILATB,IX) &
-!$OMP& PRIVATE(XLONL,XLONR,ILONL,ILONR,NOBSTRCT,NBLOCKLAND) &
+!$OMP& PRIVATE(K,IS,YWINDOW_NS,KT,KB,STEPT,STEPB,XLATT,XLATB,IX) &
+!$OMP& PRIVATE(XLONL,XLONR,NOBSTRCT,NBLOCKLAND) &
 !$OMP& PRIVATE(I,NIOBSLON,LLAND,LREALLAND,J,LNSW,L1ST) &
 !$OMP& PRIVATE(NTOTPTS)
 !         LOOP OVER MODEL LATITUDES
-          DO K=1,NGY
+        DO K=1,NGY
+          DO IS=1,2
             IF (IS == 1) THEN
               KT=K
               KB=K-1
@@ -933,11 +1021,11 @@ IF ( LLOBSTROUT ) THEN
 !           LATIDUNAL INDEX OF THE OF THE SUBGRID POINTS THAT ARE INSIDE THE MODEL GRID BOX:  
             XLATT=XLAT(KT)+STEPT
             XLATB=XLAT(KB)+STEPB
-            ILATT = NINT((90.0_JWRU- XLATT)*INVRES) + 1
-            ILATT = MAX(1,MIN(ILATT,ILAT))
-            ILATB = NINT((90.0_JWRU- XLATB)*INVRES) + 1
-            ILATB = MAX(1,MIN(ILATB,ILAT))
-            IF (ILATB == ILAT+1) ILATB=ILAT
+            YWINDOW_NS%ILATT = NINT((90.0_JWRU- XLATT)*INVRES) + 1
+            YWINDOW_NS%ILATT = MAX(1,MIN(YWINDOW_NS%ILATT,ILAT))
+            YWINDOW_NS%ILATB = NINT((90.0_JWRU- XLATB)*INVRES) + 1
+            YWINDOW_NS%ILATB = MAX(1,MIN(YWINDOW_NS%ILATB,ILAT))
+            IF (YWINDOW_NS%ILATB == ILAT+1) YWINDOW_NS%ILATB=ILAT
 
 !           LOOP OVER ALL MODEL POINTS FOR A GIVEN LATITUDE
             DO IX=1,NLONRGG(K)
@@ -954,12 +1042,12 @@ IF ( LLOBSTROUT ) THEN
 
 !               LONGITUDINAL INDEX OF THE OF THE SUBGRID POINTS THAT ARE INSIDE THE MODEL GRID BOX:  
                 IF ( DXDELLA < 0.125_JWRU) THEN
-                  ILONL = INT((XLONL + 180._JWRU)*INVRES) + 1
-                  ILONR = INT((XLONR + 180._JWRU)*INVRES) + 2
+                  YWINDOW_NS%ILONL = INT((XLONL + 180._JWRU)*INVRES) + 1
+                  YWINDOW_NS%ILONR = INT((XLONR + 180._JWRU)*INVRES) + 2
                 ELSE
 !                 It was decided to not correct the double counting for low resolution (should be removed in future)
-                  ILONL = NINT((XLONL + 180._JWRU)*INVRES) + 1
-                  ILONR = NINT((XLONR + 180._JWRU)*INVRES) + 1
+                  YWINDOW_NS%ILONL = NINT((XLONL + 180._JWRU)*INVRES) + 1
+                  YWINDOW_NS%ILONR = NINT((XLONR + 180._JWRU)*INVRES) + 1
                 ENDIF
 
 !               COMPUTE THE OBSTRUCTIONS:
@@ -967,15 +1055,18 @@ IF ( LLOBSTROUT ) THEN
                 NOBSTRCT=0
 
 !               AWAY FROM THE DATELINE
-                IF (ILONL <= ILONR) THEN
+                IF (ETOPO1_WINDOW_IS_CLEAR(YWINDOW_NS, &
+     &              IBLOCKDPT(IX,K),ITHRSHOLD(IX,K),LLEXCLTHRSHOLD(IX,K))) THEN
+                  IOBSLAT(IX,K,IS)=NOOBSTRT
+                ELSEIF (YWINDOW_NS%ILONL <= YWINDOW_NS%ILONR) THEN
                   NBLOCKLAND=0                  
 !                 LOOP OVER SUBGRID LONGITUDE LINE:
-                  DO I=ILONL,ILONR
+                  DO I=YWINDOW_NS%ILONL,YWINDOW_NS%ILONR
                     NIOBSLON=0
                     LLAND=.FALSE.
                     LREALLAND=.FALSE.
 !                   SCAN EACH SUBGRID LATTUDE:
-                    DO J=ILATT,ILATB
+                    DO J=YWINDOW_NS%ILATT,YWINDOW_NS%ILATB
                       IF (IDEPTH(I,J) >= IBLOCKDPT(IX,K) ) THEN
 !                       IF THE LONGITUDE LINE CONTAINS ACTUAL LAND (> 0) THEN THE FULL LONGITUDE WILL BLOCK ONLY IF
 !                       THERE IS A SWITCH BACK TO DEPTH < IBLOCKDPT OR VICE VERSA (see below).
@@ -1000,32 +1091,32 @@ IF ( LLOBSTROUT ) THEN
 !                       LINE CONTAINS ACTUAL LAND SUBGRID POINT(S)
 !                       SEARCH FOR A CHANGE SEA-LAND-SEA OR VICE VERSA.
                         LNSW=.TRUE.  
-                        IF (IDEPTH(I,ILATT) >= IBLOCKDPT(IX,K)) THEN
+                        IF (IDEPTH(I,YWINDOW_NS%ILATT) >= IBLOCKDPT(IX,K)) THEN
                           L1ST=.TRUE.
                         ELSE
                           L1ST=.FALSE.
                         ENDIF
-                        DO J=ILATT+1,ILATB
+                        DO J=YWINDOW_NS%ILATT+1,YWINDOW_NS%ILATB
                           IF ( ((IDEPTH(I,J) >= IBLOCKDPT(IX,K)) .NEQV. L1ST) .AND. LNSW ) THEN
                             LNSW=.FALSE.
                           ENDIF
                           IF ( ((IDEPTH(I,J) >= IBLOCKDPT(IX,K)) .EQV. L1ST) .AND. .NOT. LNSW ) THEN
 !                           LAND IS BLOCKING
-                            NIOBSLON=IREINF*(ILATB-ILATT+1)
+                            NIOBSLON=IREINF*(YWINDOW_NS%ILATB-YWINDOW_NS%ILATT+1)
                             NBLOCKLAND=NBLOCKLAND+1
                             EXIT
                           ENDIF
                         ENDDO
-                        IF (LNSW) NIOBSLON=ILATB-ILATT+1
+                        IF (LNSW) NIOBSLON=YWINDOW_NS%ILATB-YWINDOW_NS%ILATT+1
 
                       ELSE 
 !                       SPEUDO LAND
                         IF (PERCENTSHALLOW(IX,K) > PSHALLOWTRHS) THEN
 !                         mostly shallow, do not enhance obstruction
-                          NIOBSLON=ILATB-ILATT+1
+                          NIOBSLON=YWINDOW_NS%ILATB-YWINDOW_NS%ILATT+1
                         ELSEIF (PERCENTLAND(IX,K) < PLANDTRHS) THEN
 !                         does not contain too much land
-                          NIOBSLON=IREINF*(ILATB-ILATT+1)
+                          NIOBSLON=IREINF*(YWINDOW_NS%ILATB-YWINDOW_NS%ILATT+1)
                           NBLOCKLAND=NBLOCKLAND+1
                         ELSE
                           NIOBSLON=0
@@ -1037,7 +1128,8 @@ IF ( LLOBSTROUT ) THEN
                   ENDDO
 
 !                 TOTAL NUMBER OF SUBGRID POINTS, INCLUDING THE ARTIFICIALLY ENHANCED BLOCKING LINE(S)
-                  NTOTPTS=(ILATB-ILATT+1)*(ILONR-ILONL+1) + (IREINF-1)*NBLOCKLAND*(ILATB-ILATT+1)
+                  NTOTPTS=(YWINDOW_NS%ILATB-YWINDOW_NS%ILATT+1)*(YWINDOW_NS%ILONR-YWINDOW_NS%ILONL+1) + &
+     &                    (IREINF-1)*NBLOCKLAND*(YWINDOW_NS%ILATB-YWINDOW_NS%ILATT+1)
 
 !                 WAVE COMPONENT WILL BE ATTENUATED BY THE RATIO OF ALL BLOCKING SUBGRID POINTS TO THE TOTAL NUMBER OF POINTS
                   IOBSLAT(IX,K,IS) = NINT((1._JWRU-REAL(NOBSTRCT,JWRU)/NTOTPTS)*NOOBSTRT)
@@ -1046,13 +1138,13 @@ IF ( LLOBSTROUT ) THEN
 
 !               AT THE DATELINE, DEALING WITH THE PERIODICITY (simplified version)
                 ELSE
-                  NTOTPTS=(ILATB-ILATT+1)*(ILONR+ILON-ILONL+1)
+                  NTOTPTS=(YWINDOW_NS%ILATB-YWINDOW_NS%ILATT+1)*(YWINDOW_NS%ILONR+ILON-YWINDOW_NS%ILONL+1)
 
-                  DO I=1,ILONR
+                  DO I=1,YWINDOW_NS%ILONR
                     NIOBSLON=0
-                    DO J=ILATT,ILATB
+                    DO J=YWINDOW_NS%ILATT,YWINDOW_NS%ILATB
                       IF (IDEPTH(I,J) >= IBLOCKDPT(IX,K)) THEN
-                        NIOBSLON=ILATB-ILATT+1
+                        NIOBSLON=YWINDOW_NS%ILATB-YWINDOW_NS%ILATT+1
                         EXIT
                       ELSEIF (IDEPTH(I,J) >= ITHRSHOLD(IX,K) .AND. LLEXCLTHRSHOLD(IX,K) ) THEN
                         NIOBSLON=NIOBSLON+1 
@@ -1061,11 +1153,11 @@ IF ( LLOBSTROUT ) THEN
                     NOBSTRCT=NOBSTRCT+NIOBSLON
                   ENDDO
 
-                  DO I=ILONL,ILON
+                  DO I=YWINDOW_NS%ILONL,ILON
                     NIOBSLON=0
-                    DO J=ILATT,ILATB
+                    DO J=YWINDOW_NS%ILATT,YWINDOW_NS%ILATB
                       IF (IDEPTH(I,J) >= IBLOCKDPT(IX,K)) THEN
-                        NIOBSLON=ILATB-ILATT+1
+                        NIOBSLON=YWINDOW_NS%ILATB-YWINDOW_NS%ILATT+1
                         EXIT
                       ELSEIF (IDEPTH(I,J) >= ITHRSHOLD(IX,K) .AND. LLEXCLTHRSHOLD(IX,K) ) THEN
                         NIOBSLON=NIOBSLON+1 
@@ -1080,37 +1172,38 @@ IF ( LLOBSTROUT ) THEN
               ENDIF
             ENDDO
           ENDDO
-!$OMP END PARALLEL DO
         ENDDO
+!$OMP END PARALLEL DO
 
 
 !       EAST-WEST OBSTRUCTIONS
 !       -----------------------
 !       IS=1 is for the west-east advection
 !       IS=2 is for the east-west advection
+        CALL REPORT_TIMING('Obstruction north-south', ITIMER_OBSTRUCTION)
         WRITE(IU06,*) 'CREATE EAST-WEST OBSTRUCTIONS '
-        DO IS=1,2
 !$OMP PARALLEL DO SCHEDULE(DYNAMIC,1) &
-!$OMP& PRIVATE(K,XLATT,XLATB,ILATT,ILATB,IX) &
-!$OMP& PRIVATE(XLONL,XLONR,ILONL,ILONR,NOBSTRCT,NBLOCKLAND) &
+!$OMP& PRIVATE(K,IS,YWINDOW_EW,XLATT,XLATB,IX) &
+!$OMP& PRIVATE(XLONL,XLONR,NOBSTRCT,NBLOCKLAND) &
 !$OMP& PRIVATE(J,NIOBSLAT,LLAND,LREALLAND,I,LNSW,L1ST) &
 !$OMP& PRIVATE(NTOTPTS)
 !         LOOP OVER MODEL LATITUDES
-          DO K=1,NGY
+        DO K=1,NGY
+          DO IS=1,2
 !           LATIDUNAL INDEX OF THE OF THE SUBGRID POINTS THAT ARE INSIDE THE MODEL GRID BOX:  
             XLATT=XLAT(K)+0.5_JWRU*DXDELLA
             XLATB=XLAT(K)-0.5_JWRU*DXDELLA
             IF ( DXDELLA < 0.125_JWRU) THEN
-              ILATT = INT((90.0_JWRU- XLATT)*INVRES) + 1
-              ILATB = INT((90.0_JWRU- XLATB)*INVRES) + 2
+              YWINDOW_EW%ILATT = INT((90.0_JWRU- XLATT)*INVRES) + 1
+              YWINDOW_EW%ILATB = INT((90.0_JWRU- XLATB)*INVRES) + 2
             ELSE
 !             It was decided to not correct the double counting for low resolution (should be removed in future)
-              ILATT = NINT((90.0_JWRU- XLATT)*INVRES) + 1
-              ILATB = NINT((90.0_JWRU- XLATB)*INVRES) + 1
+              YWINDOW_EW%ILATT = NINT((90.0_JWRU- XLATT)*INVRES) + 1
+              YWINDOW_EW%ILATB = NINT((90.0_JWRU- XLATB)*INVRES) + 1
             ENDIF
-            ILATT = MAX(1,MIN(ILATT,ILAT))
-            ILATB = MAX(1,MIN(ILATB,ILAT))
-            IF (ILATB == ILAT+1) ILATB=ILAT
+            YWINDOW_EW%ILATT = MAX(1,MIN(YWINDOW_EW%ILATT,ILAT))
+            YWINDOW_EW%ILATB = MAX(1,MIN(YWINDOW_EW%ILATB,ILAT))
+            IF (YWINDOW_EW%ILATB == ILAT+1) YWINDOW_EW%ILATB=ILAT
 
 !           LOOP OVER ALL MODEL POINTS FOR A GIVEN LATITUDE
             DO IX=1,NLONRGG(K)
@@ -1131,24 +1224,27 @@ IF ( LLOBSTROUT ) THEN
                 ENDIF
 
 !               LONGITUDINAL INDEX OF THE OF THE SUBGRID POINTS THAT ARE INSIDE THE MODEL GRID BOX:  
-                ILONL = NINT((XLONL + 180._JWRU)*INVRES) + 1
-                ILONR = NINT((XLONR + 180._JWRU)*INVRES) + 1
+                YWINDOW_EW%ILONL = NINT((XLONL + 180._JWRU)*INVRES) + 1
+                YWINDOW_EW%ILONR = NINT((XLONR + 180._JWRU)*INVRES) + 1
 
 !               COMPUTE THE OBSTRUCTIONS:
 !               TALLY THE NUMBER OF SUB GRID POINTS THAT ARE POTENTIALLY BLOCKING WAVE PROPAGATION (NOBSTRCT)
                 NOBSTRCT=0
 
 !               AWAY FROM THE DATELINE
-                IF (ILONL <= ILONR) THEN
+                IF (ETOPO1_WINDOW_IS_CLEAR(YWINDOW_EW, &
+     &              IBLOCKDPT(IX,K),ITHRSHOLD(IX,K),LLEXCLTHRSHOLD(IX,K))) THEN
+                  IOBSLON(IX,K,IS)=NOOBSTRT
+                ELSEIF (YWINDOW_EW%ILONL <= YWINDOW_EW%ILONR) THEN
                   NBLOCKLAND=0
 !                 LOOP OVER SUBGRID LATITUDE LINE:
-                  DO J=ILATT,ILATB
+                  DO J=YWINDOW_EW%ILATT,YWINDOW_EW%ILATB
                     NIOBSLAT=0
                     LLAND=.FALSE.
                     LREALLAND=.FALSE.
 
 !                   SCAN EACH SUBGRID LONGITUDE:
-                    DO I=ILONL,ILONR
+                    DO I=YWINDOW_EW%ILONL,YWINDOW_EW%ILONR
                       IF (IDEPTH(I,J) >= IBLOCKDPT(IX,K) ) THEN
 !                       IF THE LATITUDE LINE CONTAINS ACTUAL LAND (> 0) THEN THE FULL LONGITUDE WILL BLOCK ONLY IF
 !                       THERE IS A SWITCH BACK TO DEPTH < IBLOCKDPT OR VICE VERSA (see below).
@@ -1173,30 +1269,30 @@ IF ( LLOBSTROUT ) THEN
 !                       LINE CONTAINS ACTUAL LAND SUBGRID POINT(S)
 !                       SEARCH FOR A CHANGE SEA-LAND-SEA OR VICE VERSA.
                         LNSW=.TRUE.  
-                        IF (IDEPTH(ILONL,J) >= IBLOCKDPT(IX,K) ) THEN
+                        IF (IDEPTH(YWINDOW_EW%ILONL,J) >= IBLOCKDPT(IX,K) ) THEN
                           L1ST=.TRUE.
                         ELSE
                           L1ST=.FALSE.
                         ENDIF
-                        DO I=ILONL+1,ILONR
+                        DO I=YWINDOW_EW%ILONL+1,YWINDOW_EW%ILONR
                           IF ( ((IDEPTH(I,J) >= IBLOCKDPT(IX,K)) .NEQV. L1ST) .AND. LNSW ) THEN
                             LNSW=.FALSE.
                           ENDIF
                           IF ( ((IDEPTH(I,J) >= IBLOCKDPT(IX,K)) .EQV. L1ST) .AND. .NOT. LNSW ) THEN
 !                           LAND IS BLOCKING
-                            NIOBSLAT=IREINF*(ILONR-ILONL+1)
+                            NIOBSLAT=IREINF*(YWINDOW_EW%ILONR-YWINDOW_EW%ILONL+1)
                             NBLOCKLAND=NBLOCKLAND+1
                             EXIT
                           ENDIF
                         ENDDO
-                        IF (LNSW) NIOBSLAT=ILONR-ILONL+1
+                        IF (LNSW) NIOBSLAT=YWINDOW_EW%ILONR-YWINDOW_EW%ILONL+1
 
                       ELSE
 !                       SPEUDO LAND
                         IF (PERCENTSHALLOW(IX,K) > PSHALLOWTRHS) THEN
-                          NIOBSLAT=ILONR-ILONL+1
+                          NIOBSLAT=YWINDOW_EW%ILONR-YWINDOW_EW%ILONL+1
                         ELSEIF (PERCENTLAND(IX,K) < PLANDTRHS) THEN
-                          NIOBSLAT=IREINF*(ILONR-ILONL+1)
+                          NIOBSLAT=IREINF*(YWINDOW_EW%ILONR-YWINDOW_EW%ILONL+1)
                           NBLOCKLAND=NBLOCKLAND+1
                         ELSE
                           NIOBSLAT=0
@@ -1208,7 +1304,8 @@ IF ( LLOBSTROUT ) THEN
                   ENDDO
 
 !                 TOTAL NUMBER OF SUBGRID POINTS, INCLUDING THE ARTIFICIALLY ENHANCED BLOCKING LINE(S)
-                  NTOTPTS = (ILATB-ILATT+1)*(ILONR-ILONL+1) + (IREINF-1)*NBLOCKLAND*(ILONR-ILONL+1) 
+                  NTOTPTS = (YWINDOW_EW%ILATB-YWINDOW_EW%ILATT+1)*(YWINDOW_EW%ILONR-YWINDOW_EW%ILONL+1) + &
+     &                      (IREINF-1)*NBLOCKLAND*(YWINDOW_EW%ILONR-YWINDOW_EW%ILONL+1)
 
 !                 WAVE COMPONENT WILL BE ATTENUATED BY THE RATIO OF ALL BLOCKING SUBGRID POINTS TO THE TOTAL NUMBER OF POINTS
                   IOBSLON(IX,K,IS) = NINT((1._JWRU-REAL(NOBSTRCT,JWRU)/NTOTPTS)*NOOBSTRT)
@@ -1217,20 +1314,20 @@ IF ( LLOBSTROUT ) THEN
 
 !               AT THE DATELINE, DEALING WITH THE PERIODICITY (simplified version)
                 ELSE
-                  NTOTPTS=(ILATB-ILATT+1)*(ILONR+ILON-ILONL+1)
-                  DO J=ILATT,ILATB
+                  NTOTPTS=(YWINDOW_EW%ILATB-YWINDOW_EW%ILATT+1)*(YWINDOW_EW%ILONR+ILON-YWINDOW_EW%ILONL+1)
+                  DO J=YWINDOW_EW%ILATT,YWINDOW_EW%ILATB
                     NIOBSLAT=0
-                    DO I=1,ILONR
+                    DO I=1,YWINDOW_EW%ILONR
                       IF (IDEPTH(I,J) >= IBLOCKDPT(IX,K)) THEN
-                        NIOBSLAT=ILONR+ILON-ILONL+1
+                        NIOBSLAT=YWINDOW_EW%ILONR+ILON-YWINDOW_EW%ILONL+1
                         GOTO 1111 
                       ELSEIF (IDEPTH(I,J) >= ITHRSHOLD(IX,K) .AND. LLEXCLTHRSHOLD(IX,K) ) THEN
                         NIOBSLAT=NIOBSLAT+1 
                       ENDIF
                     ENDDO
-                    DO I=ILONL,ILON
+                    DO I=YWINDOW_EW%ILONL,ILON
                       IF (IDEPTH(I,J) >= IBLOCKDPT(IX,K)) THEN
-                        NIOBSLAT=ILONR+ILON-ILONL+1
+                        NIOBSLAT=YWINDOW_EW%ILONR+ILON-YWINDOW_EW%ILONL+1
                         EXIT
                       ELSEIF (IDEPTH(I,J) >= ITHRSHOLD(IX,K) .AND. LLEXCLTHRSHOLD(IX,K) ) THEN
                         NIOBSLAT=NIOBSLAT+1 
@@ -1248,8 +1345,8 @@ IF ( LLOBSTROUT ) THEN
               ENDIF
             ENDDO
           ENDDO
-!$OMP END PARALLEL DO
         ENDDO
+!$OMP END PARALLEL DO
 
 
 !       NORTH-WEST-SOUTH-EAST OBSTRUCTIONS (for IPROPAGS = 1)
@@ -1257,16 +1354,17 @@ IF ( LLOBSTROUT ) THEN
 !       IS=1 is for the southeast-northwest advection
 !       IS=2 is for the northwest-southeast advection
 
+        CALL REPORT_TIMING('Obstruction east-west', ITIMER_OBSTRUCTION)
         WRITE(IU06,*) 'CREATE NORTH-WEST-SOUTH-EAST OBSTRUCTIONS '
 
-!       first search north-south
-        DO IS=1,2
+!       Compute both component scans at each sea point before averaging.
 !$OMP PARALLEL DO SCHEDULE(DYNAMIC,1) &
-!$OMP& PRIVATE(K,KT,KB,STEPT,STEPB,XLATT,XLATB,ILATT,ILATB,IX) &
-!$OMP& PRIVATE(XLON,XLONL,XLONR,ILONL,ILONR,NOBSTRCT,NBLOCKLAND) &
-!$OMP& PRIVATE(I,NIOBSLON,LLAND,LREALLAND,J,LNSW,L1ST) &
-!$OMP& PRIVATE(NTOTPTS)
-          DO K=1,NGY
+!$OMP& PRIVATE(K,IS,YWINDOW_NS,YWINDOW_EW,KT,KB,STEPT,STEPB,XLATT,XLATB,IX) &
+!$OMP& PRIVATE(XLON,XLONL,XLONR,NOBSTRCT,NBLOCKLAND) &
+!$OMP& PRIVATE(I,NIOBSLON,NIOBSLAT,LLAND,LREALLAND,J,LNSW,L1ST) &
+!$OMP& PRIVATE(NTOTPTS,ITEMPEW,XX)
+        DO K=1,NGY
+          DO IS=1,2
             IF (IS == 1) THEN
               KT=K
               KB=K-1
@@ -1280,14 +1378,29 @@ IF ( LLOBSTROUT ) THEN
             ENDIF
             XLATT=XLAT(KT)+STEPT
             XLATB=XLAT(KB)+STEPB
-            ILATT = NINT((90.0_JWRU- XLATT)*INVRES) + 1
-            ILATT = MAX(1,MIN(ILATT,ILAT))
-            ILATB = NINT((90.0_JWRU- XLATB)*INVRES) + 1
-            ILATB = MAX(1,MIN(ILATB,ILAT))
-            IF (ILATB == ILAT+1) ILATB=ILAT
+            YWINDOW_NS%ILATT = NINT((90.0_JWRU- XLATT)*INVRES) + 1
+            YWINDOW_NS%ILATT = MAX(1,MIN(YWINDOW_NS%ILATT,ILAT))
+            YWINDOW_NS%ILATB = NINT((90.0_JWRU- XLATB)*INVRES) + 1
+            YWINDOW_NS%ILATB = MAX(1,MIN(YWINDOW_NS%ILATB,ILAT))
+            IF (YWINDOW_NS%ILATB == ILAT+1) YWINDOW_NS%ILATB=ILAT
+
+            XLATT=XLAT(K)+(IS-1)*DXDELLA
+            XLATB=XLAT(K)-(2-IS)*DXDELLA
+            IF ( DXDELLA < 0.125_JWRU) THEN
+              YWINDOW_EW%ILATT = INT((90.0_JWRU- XLATT)*INVRES) + 1
+              YWINDOW_EW%ILATB = INT((90.0_JWRU- XLATB)*INVRES) + 2
+            ELSE
+!             It was decided to not correct the double counting for low resolution (should be removed in future)
+              YWINDOW_EW%ILATT = NINT((90.0_JWRU- XLATT)*INVRES) + 1
+              YWINDOW_EW%ILATB = NINT((90.0_JWRU- XLATB)*INVRES) + 1
+            ENDIF
+            YWINDOW_EW%ILATT = MAX(1,MIN(YWINDOW_EW%ILATT,ILAT))
+            YWINDOW_EW%ILATB = MAX(1,MIN(YWINDOW_EW%ILATB,ILAT))
+            IF (YWINDOW_EW%ILATB == ILAT+1) YWINDOW_EW%ILATB=ILAT
 
             DO IX=1,NLONRGG(K)
               IF (LLSM(IX,K)) THEN
+!               First search north-south.
                 XLON=DAMOWEP + REAL(IX-1,JWRU)*ZDELLO(K)
                 XLONL=XLON -(IS-1)*DXDELLA
                 IF (XLONL > 180._JWRU) THEN
@@ -1299,23 +1412,26 @@ IF ( LLOBSTROUT ) THEN
                 ENDIF
 
                 IF ( DXDELLA < 0.125_JWRU) THEN
-                  ILONL = INT((XLONL + 180._JWRU)*INVRES) + 1
-                  ILONR = INT((XLONR + 180._JWRU)*INVRES) + 2
+                  YWINDOW_NS%ILONL = INT((XLONL + 180._JWRU)*INVRES) + 1
+                  YWINDOW_NS%ILONR = INT((XLONR + 180._JWRU)*INVRES) + 2
                 ELSE
 !                 It was decided to not correct the double counting for low resolution (should be removed in future)
-                  ILONL = NINT((XLONL + 180._JWRU)*INVRES) + 1
-                  ILONR = NINT((XLONR + 180._JWRU)*INVRES) + 1
+                  YWINDOW_NS%ILONL = NINT((XLONL + 180._JWRU)*INVRES) + 1
+                  YWINDOW_NS%ILONR = NINT((XLONR + 180._JWRU)*INVRES) + 1
                 ENDIF
 
                 NOBSTRCT=0
 
-                IF (ILONL <= ILONR) THEN
+                IF (ETOPO1_WINDOW_IS_CLEAR(YWINDOW_NS, &
+     &              IBLOCKDPT(IX,K),ITHRSHOLD(IX,K),LLEXCLTHRSHOLD(IX,K))) THEN
+                  IOBSRLAT(IX,K,IS)=NOOBSTRT
+                ELSEIF (YWINDOW_NS%ILONL <= YWINDOW_NS%ILONR) THEN
                   NBLOCKLAND=0
-                  DO I=ILONL,ILONR
+                  DO I=YWINDOW_NS%ILONL,YWINDOW_NS%ILONR
                     NIOBSLON=0
                     LLAND=.FALSE.
                     LREALLAND=.FALSE.
-                    DO J=ILATT,ILATB
+                    DO J=YWINDOW_NS%ILATT,YWINDOW_NS%ILATB
                       IF (IDEPTH(I,J) >= IBLOCKDPT(IX,K) ) THEN
 !                     IF LAND THEN THE FULL LONGITUDE IS BLOCKED
 !                     IF THERE IS A SWITCH BACK TO SEA OR VICE VERSA
@@ -1336,28 +1452,28 @@ IF ( LLOBSTROUT ) THEN
                     IF (LLAND) THEN
                       IF (LREALLAND) THEN
                         LNSW=.TRUE.  
-                        IF (IDEPTH(I,ILATT) >= IBLOCKDPT(IX,K)) THEN
+                        IF (IDEPTH(I,YWINDOW_NS%ILATT) >= IBLOCKDPT(IX,K)) THEN
                           L1ST=.TRUE.
                         ELSE
                           L1ST=.FALSE.
                         ENDIF
-                        DO J=ILATT+1,ILATB
+                        DO J=YWINDOW_NS%ILATT+1,YWINDOW_NS%ILATB
                           IF ( ((IDEPTH(I,J) >= IBLOCKDPT(IX,K)) .NEQV. L1ST) .AND. LNSW ) THEN
                             LNSW=.FALSE.
                           ENDIF
                           IF ( ((IDEPTH(I,J) >= IBLOCKDPT(IX,K)) .EQV. L1ST) .AND. .NOT. LNSW ) THEN
 !                           LAND IS BLOCKING
-                            NIOBSLON=IREINF*(ILATB-ILATT+1)
+                            NIOBSLON=IREINF*(YWINDOW_NS%ILATB-YWINDOW_NS%ILATT+1)
                             NBLOCKLAND=NBLOCKLAND+1
                             EXIT
                           ENDIF
                         ENDDO
-                        IF (LNSW) NIOBSLON=ILATB-ILATT+1
+                        IF (LNSW) NIOBSLON=YWINDOW_NS%ILATB-YWINDOW_NS%ILATT+1
                       ELSE
                         IF (PERCENTSHALLOW(IX,K) > PSHALLOWTRHS) THEN
-                          NIOBSLON=ILATB-ILATT+1
+                          NIOBSLON=YWINDOW_NS%ILATB-YWINDOW_NS%ILATT+1
                         ELSEIF (PERCENTLAND(IX,K) < PLANDTRHS) THEN
-                          NIOBSLON=IREINF*(ILATB-ILATT+1)
+                          NIOBSLON=IREINF*(YWINDOW_NS%ILATB-YWINDOW_NS%ILATT+1)
                           NBLOCKLAND=NBLOCKLAND+1
                         ELSE
                           NIOBSLON=0
@@ -1367,17 +1483,17 @@ IF ( LLOBSTROUT ) THEN
 
                     NOBSTRCT=NOBSTRCT+NIOBSLON
                   ENDDO
-                  NTOTPTS=(ILATB-ILATT+1)*(ILONR-ILONL+1)+              &
-     &                    (IREINF-1)*NBLOCKLAND*(ILATB-ILATT+1)
+                  NTOTPTS=(YWINDOW_NS%ILATB-YWINDOW_NS%ILATT+1)*(YWINDOW_NS%ILONR-YWINDOW_NS%ILONL+1)+              &
+     &                    (IREINF-1)*NBLOCKLAND*(YWINDOW_NS%ILATB-YWINDOW_NS%ILATT+1)
 
                   IOBSRLAT(IX,K,IS) = NINT((1._JWRU-REAL(NOBSTRCT,JWRU)/NTOTPTS)*NOOBSTRT)
                 ELSE
-                  NTOTPTS=(ILATB-ILATT+1)*(ILONR+ILON-ILONL+1)
-                  DO I=1,ILONR
+                  NTOTPTS=(YWINDOW_NS%ILATB-YWINDOW_NS%ILATT+1)*(YWINDOW_NS%ILONR+ILON-YWINDOW_NS%ILONL+1)
+                  DO I=1,YWINDOW_NS%ILONR
                     NIOBSLON=0
-                    DO J=ILATT,ILATB
+                    DO J=YWINDOW_NS%ILATT,YWINDOW_NS%ILATB
                       IF (IDEPTH(I,J) >= IBLOCKDPT(IX,K)) THEN
-                        NIOBSLON=ILATB-ILATT+1
+                        NIOBSLON=YWINDOW_NS%ILATB-YWINDOW_NS%ILATT+1
                         EXIT
                       ELSEIF (IDEPTH(I,J) >= ITHRSHOLD(IX,K) .AND. LLEXCLTHRSHOLD(IX,K)) THEN
                         NIOBSLON=NIOBSLON+1 
@@ -1385,11 +1501,11 @@ IF ( LLOBSTROUT ) THEN
                     ENDDO
                     NOBSTRCT=NOBSTRCT+NIOBSLON
                   ENDDO
-                  DO I=ILONL,ILON
+                  DO I=YWINDOW_NS%ILONL,ILON
                     NIOBSLON=0
-                    DO J=ILATT,ILATB
+                    DO J=YWINDOW_NS%ILATT,YWINDOW_NS%ILATB
                       IF (IDEPTH(I,J) >= IBLOCKDPT(IX,K)) THEN
-                        NIOBSLON=ILATB-ILATT+1
+                        NIOBSLON=YWINDOW_NS%ILATB-YWINDOW_NS%ILATT+1
                         EXIT
                       ELSEIF (IDEPTH(I,J) >= ITHRSHOLD(IX,K) .AND. LLEXCLTHRSHOLD(IX,K)) THEN
                         NIOBSLON=NIOBSLON+1 
@@ -1400,37 +1516,7 @@ IF ( LLOBSTROUT ) THEN
                   IOBSRLAT(IX,K,IS) = NINT((1._JWRU-REAL(NOBSTRCT,JWRU)/NTOTPTS)*NOOBSTRT) 
                 ENDIF
 
-              ENDIF
-            ENDDO
-
-          ENDDO
-!$OMP END PARALLEL DO
-        ENDDO
-
-!       then search east-west and average 
-        DO IS=1,2
-!$OMP PARALLEL DO SCHEDULE(DYNAMIC,1) &
-!$OMP& PRIVATE(K,XLATT,XLATB,ILATT,ILATB,IX) &
-!$OMP& PRIVATE(XLON,XLONL,XLONR,ILONL,ILONR,NOBSTRCT,NBLOCKLAND) &
-!$OMP& PRIVATE(J,NIOBSLAT,LLAND,LREALLAND,I,LNSW,L1ST) &
-!$OMP& PRIVATE(NTOTPTS,ITEMPEW,XX)
-          DO K=1,NGY
-            XLATT=XLAT(K)+(IS-1)*DXDELLA
-            XLATB=XLAT(K)-(2-IS)*DXDELLA
-            IF ( DXDELLA < 0.125_JWRU) THEN
-              ILATT = INT((90.0_JWRU- XLATT)*INVRES) + 1
-              ILATB = INT((90.0_JWRU- XLATB)*INVRES) + 2
-            ELSE
-!             It was decided to not correct the double counting for low resolution (should be removed in future)
-              ILATT = NINT((90.0_JWRU- XLATT)*INVRES) + 1
-              ILATB = NINT((90.0_JWRU- XLATB)*INVRES) + 1
-            ENDIF
-            ILATT = MAX(1,MIN(ILATT,ILAT))
-            ILATB = MAX(1,MIN(ILATB,ILAT))
-            IF (ILATB == ILAT+1) ILATB=ILAT
-
-            DO IX=1,NLONRGG(K)
-              IF (LLSM(IX,K)) THEN
+!               Then search east-west and average at the same sea point.
                 XLON=DAMOWEP + REAL(IX-1,JWRU)*ZDELLO(K)
                 IF (IS == 1) THEN
                   XLONL=XLON + RESOL
@@ -1446,18 +1532,21 @@ IF ( LLOBSTROUT ) THEN
                   XLONR=XLONR-360._JWRU
                 ENDIF
 
-                ILONL = NINT((XLONL + 180._JWRU)*INVRES) + 1
-                ILONR = NINT((XLONR + 180._JWRU)*INVRES) + 1
+                YWINDOW_EW%ILONL = NINT((XLONL + 180._JWRU)*INVRES) + 1
+                YWINDOW_EW%ILONR = NINT((XLONR + 180._JWRU)*INVRES) + 1
 
                 NOBSTRCT=0
 
-                IF (ILONL <= ILONR) THEN
+                IF (ETOPO1_WINDOW_IS_CLEAR(YWINDOW_EW, &
+     &              IBLOCKDPT(IX,K),ITHRSHOLD(IX,K),LLEXCLTHRSHOLD(IX,K))) THEN
+                  ITEMPEW=NOOBSTRT
+                ELSEIF (YWINDOW_EW%ILONL <= YWINDOW_EW%ILONR) THEN
                   NBLOCKLAND=0
-                  DO J=ILATT,ILATB
+                  DO J=YWINDOW_EW%ILATT,YWINDOW_EW%ILATB
                     NIOBSLAT=0
                     LLAND=.FALSE.
                     LREALLAND=.FALSE.
-                    DO I=ILONL,ILONR
+                    DO I=YWINDOW_EW%ILONL,YWINDOW_EW%ILONR
                       IF (IDEPTH(I,J) >= IBLOCKDPT(IX,K) ) THEN
 !                     IF LAND THEN THE FULL LONGITUDE IS BLOCKED
 !                     IF THERE IS A SWITCH BACK TO SEA OR VICE VERSA
@@ -1478,28 +1567,28 @@ IF ( LLOBSTROUT ) THEN
                     IF (LLAND) THEN
                       IF (LREALLAND) THEN
                         LNSW=.TRUE.  
-                        IF (IDEPTH(ILONL,J) >= IBLOCKDPT(IX,K) ) THEN
+                        IF (IDEPTH(YWINDOW_EW%ILONL,J) >= IBLOCKDPT(IX,K) ) THEN
                           L1ST=.TRUE.
                         ELSE
                           L1ST=.FALSE.
                         ENDIF
-                        DO I=ILONL+1,ILONR
+                        DO I=YWINDOW_EW%ILONL+1,YWINDOW_EW%ILONR
                           IF ( ((IDEPTH(I,J) >= IBLOCKDPT(IX,K)) .NEQV. L1ST) .AND. LNSW ) THEN
                             LNSW=.FALSE.
                           ENDIF
                           IF ( ((IDEPTH(I,J) >= IBLOCKDPT(IX,K)) .EQV. L1ST) .AND. .NOT. LNSW ) THEN
 !                           LAND IS BLOCKING
-                            NIOBSLAT=IREINF*(ILONR-ILONL+1)
+                            NIOBSLAT=IREINF*(YWINDOW_EW%ILONR-YWINDOW_EW%ILONL+1)
                             NBLOCKLAND=NBLOCKLAND+1
                             EXIT
                           ENDIF
                         ENDDO
-                        IF (LNSW) NIOBSLAT=ILONR-ILONL+1
+                        IF (LNSW) NIOBSLAT=YWINDOW_EW%ILONR-YWINDOW_EW%ILONL+1
                       ELSE
                         IF (PERCENTSHALLOW(IX,K) > PSHALLOWTRHS) THEN
-                          NIOBSLAT=ILONR-ILONL+1
+                          NIOBSLAT=YWINDOW_EW%ILONR-YWINDOW_EW%ILONL+1
                         ELSEIF (PERCENTLAND(IX,K) < PLANDTRHS) THEN
-                          NIOBSLAT=IREINF*(ILONR-ILONL+1)
+                          NIOBSLAT=IREINF*(YWINDOW_EW%ILONR-YWINDOW_EW%ILONL+1)
                           NBLOCKLAND=NBLOCKLAND+1
                         ELSE
                           NIOBSLAT=0
@@ -1510,24 +1599,24 @@ IF ( LLOBSTROUT ) THEN
                     NOBSTRCT=NOBSTRCT+NIOBSLAT
                   ENDDO
 
-                  NTOTPTS=(ILATB-ILATT+1)*(ILONR-ILONL+1)+              &
-     &                    (IREINF-1)*NBLOCKLAND*(ILONR-ILONL+1)
+                  NTOTPTS=(YWINDOW_EW%ILATB-YWINDOW_EW%ILATT+1)*(YWINDOW_EW%ILONR-YWINDOW_EW%ILONL+1)+              &
+     &                    (IREINF-1)*NBLOCKLAND*(YWINDOW_EW%ILONR-YWINDOW_EW%ILONL+1)
                   ITEMPEW=NINT((1._JWRU-REAL(NOBSTRCT,JWRU)/NTOTPTS)*NOOBSTRT)
                 ELSE
-                  NTOTPTS=(ILATB-ILATT+1)*(ILONR+ILON-ILONL+1)
-                  DO J=ILATT,ILATB
+                  NTOTPTS=(YWINDOW_EW%ILATB-YWINDOW_EW%ILATT+1)*(YWINDOW_EW%ILONR+ILON-YWINDOW_EW%ILONL+1)
+                  DO J=YWINDOW_EW%ILATT,YWINDOW_EW%ILATB
                     NIOBSLAT=0
-                    DO I=1,ILONR
+                    DO I=1,YWINDOW_EW%ILONR
                       IF (IDEPTH(I,J) >= IBLOCKDPT(IX,K)) THEN
-                        NIOBSLAT=ILONR+ILON-ILONL+1
+                        NIOBSLAT=YWINDOW_EW%ILONR+ILON-YWINDOW_EW%ILONL+1
                         GOTO 2222 
                       ELSEIF (IDEPTH(I,J) >= ITHRSHOLD(IX,K) .AND. LLEXCLTHRSHOLD(IX,K)) THEN
                         NIOBSLAT=NIOBSLAT+1 
                       ENDIF
                     ENDDO
-                    DO I=ILONL,ILON
+                    DO I=YWINDOW_EW%ILONL,ILON
                       IF (IDEPTH(I,J) >= IBLOCKDPT(IX,K)) THEN
-                        NIOBSLAT=ILONR+ILON-ILONL+1
+                        NIOBSLAT=YWINDOW_EW%ILONR+ILON-YWINDOW_EW%ILONL+1
                         EXIT
                       ELSEIF (IDEPTH(I,J) >= ITHRSHOLD(IX,K) .AND. LLEXCLTHRSHOLD(IX,K)) THEN
                         NIOBSLAT=NIOBSLAT+1 
@@ -1545,8 +1634,8 @@ IF ( LLOBSTROUT ) THEN
               ENDIF
             ENDDO
           ENDDO
-!$OMP END PARALLEL DO
         ENDDO
+!$OMP END PARALLEL DO
 
 
 !       SOUTH-WEST-NORTH-EAST OBSTRUCTIONS (for IPROPAGS = 1)
@@ -1554,16 +1643,17 @@ IF ( LLOBSTROUT ) THEN
 !       IS=1 is for the southwest-northeast advection
 !       IS=2 is for the northeast-southwest advection
 
+        CALL REPORT_TIMING('Obstruction northwest-southeast', ITIMER_OBSTRUCTION)
         WRITE(IU06,*) 'CREATE SOUTH-WEST-NORTH-EAST OBSTRUCTIONS '
 
-!       first search north-south
-        DO IS=1,2
+!       Compute both component scans at each sea point before averaging.
 !$OMP PARALLEL DO SCHEDULE(DYNAMIC,1) &
-!$OMP& PRIVATE(K,KT,KB,STEPT,STEPB,XLATT,XLATB,ILATT,ILATB,IX) &
-!$OMP& PRIVATE(XLON,XLONL,XLONR,ILONL,ILONR,NOBSTRCT,NBLOCKLAND) &
-!$OMP& PRIVATE(I,NIOBSLON,LLAND,LREALLAND,J,LNSW,L1ST) &
-!$OMP& PRIVATE(NTOTPTS)
-          DO K=1,NGY
+!$OMP& PRIVATE(K,IS,YWINDOW_NS,YWINDOW_EW,KT,KB,STEPT,STEPB,XLATT,XLATB,IX) &
+!$OMP& PRIVATE(XLON,XLONL,XLONR,NOBSTRCT,NBLOCKLAND) &
+!$OMP& PRIVATE(I,NIOBSLON,NIOBSLAT,LLAND,LREALLAND,J,LNSW,L1ST) &
+!$OMP& PRIVATE(NTOTPTS,ITEMPEW,XX)
+        DO K=1,NGY
+          DO IS=1,2
             IF (IS == 1) THEN
               KT=K
               KB=K-1
@@ -1577,14 +1667,29 @@ IF ( LLOBSTROUT ) THEN
             ENDIF
             XLATT=XLAT(KT)+STEPT
             XLATB=XLAT(KB)+STEPB
-            ILATT = NINT((90.0_JWRU- XLATT)*INVRES) + 1
-            ILATT = MAX(1,MIN(ILATT,ILAT))
-            ILATB = NINT((90.0_JWRU- XLATB)*INVRES) + 1
-            ILATB = MAX(1,MIN(ILATB,ILAT))
-            IF (ILATB == ILAT+1) ILATB=ILAT
+            YWINDOW_NS%ILATT = NINT((90.0_JWRU- XLATT)*INVRES) + 1
+            YWINDOW_NS%ILATT = MAX(1,MIN(YWINDOW_NS%ILATT,ILAT))
+            YWINDOW_NS%ILATB = NINT((90.0_JWRU- XLATB)*INVRES) + 1
+            YWINDOW_NS%ILATB = MAX(1,MIN(YWINDOW_NS%ILATB,ILAT))
+            IF (YWINDOW_NS%ILATB == ILAT+1) YWINDOW_NS%ILATB=ILAT
+
+            XLATT=XLAT(K)+(IS-1)*DXDELLA
+            XLATB=XLAT(K)-(2-IS)*DXDELLA
+            IF ( DXDELLA < 0.125_JWRU) THEN
+              YWINDOW_EW%ILATT = INT((90.0_JWRU- XLATT)*INVRES) + 1
+              YWINDOW_EW%ILATB = INT((90.0_JWRU- XLATB)*INVRES) + 2
+            ELSE
+!             It was decided to not correct the double counting for low resolution (should be removed in future)
+              YWINDOW_EW%ILATT = NINT((90.0_JWRU- XLATT)*INVRES) + 1
+              YWINDOW_EW%ILATB = NINT((90.0_JWRU- XLATB)*INVRES) + 1
+            ENDIF
+            YWINDOW_EW%ILATT = MAX(1,MIN(YWINDOW_EW%ILATT,ILAT))
+            YWINDOW_EW%ILATB = MAX(1,MIN(YWINDOW_EW%ILATB,ILAT))
+            IF (YWINDOW_EW%ILATB == ILAT+1) YWINDOW_EW%ILATB=ILAT
 
             DO IX=1,NLONRGG(K)
               IF (LLSM(IX,K)) THEN
+!               First search north-south.
                 XLON=DAMOWEP + REAL(IX-1,JWRU)*ZDELLO(K)
                 XLONL=XLON -(2-IS)*DXDELLA
                 IF (XLONL > 180._JWRU) THEN
@@ -1596,23 +1701,26 @@ IF ( LLOBSTROUT ) THEN
                 ENDIF
 
                 IF ( DXDELLA < 0.125_JWRU) THEN
-                  ILONL = INT((XLONL + 180._JWRU)*INVRES) + 1
-                  ILONR = INT((XLONR + 180._JWRU)*INVRES) + 2
+                  YWINDOW_NS%ILONL = INT((XLONL + 180._JWRU)*INVRES) + 1
+                  YWINDOW_NS%ILONR = INT((XLONR + 180._JWRU)*INVRES) + 2
                 ELSE
 !                 It was decided to not correct the double counting for low resolution (should be removed in future)
-                  ILONL = NINT((XLONL + 180._JWRU)*INVRES) + 1
-                  ILONR = NINT((XLONR + 180._JWRU)*INVRES) + 1
+                  YWINDOW_NS%ILONL = NINT((XLONL + 180._JWRU)*INVRES) + 1
+                  YWINDOW_NS%ILONR = NINT((XLONR + 180._JWRU)*INVRES) + 1
                 ENDIF
 
                 NOBSTRCT=0
 
-                IF (ILONL <= ILONR) THEN
+                IF (ETOPO1_WINDOW_IS_CLEAR(YWINDOW_NS, &
+     &              IBLOCKDPT(IX,K),ITHRSHOLD(IX,K),LLEXCLTHRSHOLD(IX,K))) THEN
+                  IOBSRLON(IX,K,IS)=NOOBSTRT
+                ELSEIF (YWINDOW_NS%ILONL <= YWINDOW_NS%ILONR) THEN
                   NBLOCKLAND=0
-                  DO I=ILONL,ILONR
+                  DO I=YWINDOW_NS%ILONL,YWINDOW_NS%ILONR
                     NIOBSLON=0
                     LLAND=.FALSE.
                     LREALLAND=.FALSE.
-                    DO J=ILATT,ILATB
+                    DO J=YWINDOW_NS%ILATT,YWINDOW_NS%ILATB
                       IF (IDEPTH(I,J) >= IBLOCKDPT(IX,K) ) THEN
 !                     IF LAND THEN THE FULL LONGITUDE IS BLOCKED
 !                     IF THERE IS A SWITCH BACK TO SEA OR VICE VERSA
@@ -1633,28 +1741,28 @@ IF ( LLOBSTROUT ) THEN
                     IF (LLAND) THEN
                       IF (LREALLAND) THEN
                         LNSW=.TRUE.  
-                        IF (IDEPTH(I,ILATT) >= IBLOCKDPT(IX,K)) THEN
+                        IF (IDEPTH(I,YWINDOW_NS%ILATT) >= IBLOCKDPT(IX,K)) THEN
                           L1ST=.TRUE.
                         ELSE
                           L1ST=.FALSE.
                         ENDIF
-                        DO J=ILATT+1,ILATB
+                        DO J=YWINDOW_NS%ILATT+1,YWINDOW_NS%ILATB
                           IF ( ((IDEPTH(I,J) >= IBLOCKDPT(IX,K)) .NEQV. L1ST) .AND. LNSW ) THEN
                             LNSW=.FALSE.
                           ENDIF
                           IF ( ((IDEPTH(I,J) >= IBLOCKDPT(IX,K)) .EQV. L1ST) .AND. .NOT. LNSW ) THEN
 !                           LAND IS BLOCKING
-                            NIOBSLON=IREINF*(ILATB-ILATT+1)
+                            NIOBSLON=IREINF*(YWINDOW_NS%ILATB-YWINDOW_NS%ILATT+1)
                             NBLOCKLAND=NBLOCKLAND+1
                             EXIT
                           ENDIF
                         ENDDO
-                        IF (LNSW) NIOBSLON=ILATB-ILATT+1
+                        IF (LNSW) NIOBSLON=YWINDOW_NS%ILATB-YWINDOW_NS%ILATT+1
                       ELSE
                         IF (PERCENTSHALLOW(IX,K) > PSHALLOWTRHS) THEN
-                          NIOBSLON=ILATB-ILATT+1
+                          NIOBSLON=YWINDOW_NS%ILATB-YWINDOW_NS%ILATT+1
                         ELSEIF (PERCENTLAND(IX,K) < PLANDTRHS) THEN
-                          NIOBSLON=IREINF*(ILATB-ILATT+1)
+                          NIOBSLON=IREINF*(YWINDOW_NS%ILATB-YWINDOW_NS%ILATT+1)
                           NBLOCKLAND=NBLOCKLAND+1
                         ELSE
                           NIOBSLON=0
@@ -1664,17 +1772,17 @@ IF ( LLOBSTROUT ) THEN
 
                     NOBSTRCT=NOBSTRCT+NIOBSLON
                   ENDDO
-                  NTOTPTS=(ILATB-ILATT+1)*(ILONR-ILONL+1)+              &
-     &                    (IREINF-1)*NBLOCKLAND*(ILATB-ILATT+1)
+                  NTOTPTS=(YWINDOW_NS%ILATB-YWINDOW_NS%ILATT+1)*(YWINDOW_NS%ILONR-YWINDOW_NS%ILONL+1)+              &
+     &                    (IREINF-1)*NBLOCKLAND*(YWINDOW_NS%ILATB-YWINDOW_NS%ILATT+1)
 
                   IOBSRLON(IX,K,IS) = NINT((1._JWRU-REAL(NOBSTRCT,JWRU)/NTOTPTS)*NOOBSTRT)
                 ELSE
-                  NTOTPTS=(ILATB-ILATT+1)*(ILONR+ILON-ILONL+1)
-                  DO I=1,ILONR
+                  NTOTPTS=(YWINDOW_NS%ILATB-YWINDOW_NS%ILATT+1)*(YWINDOW_NS%ILONR+ILON-YWINDOW_NS%ILONL+1)
+                  DO I=1,YWINDOW_NS%ILONR
                     NIOBSLON=0
-                    DO J=ILATT,ILATB
+                    DO J=YWINDOW_NS%ILATT,YWINDOW_NS%ILATB
                       IF (IDEPTH(I,J) >= IBLOCKDPT(IX,K)) THEN
-                        NIOBSLON=ILATB-ILATT+1
+                        NIOBSLON=YWINDOW_NS%ILATB-YWINDOW_NS%ILATT+1
                         EXIT
                       ELSEIF (IDEPTH(I,J) >= ITHRSHOLD(IX,K) .AND. LLEXCLTHRSHOLD(IX,K)) THEN
                         NIOBSLON=NIOBSLON+1 
@@ -1682,11 +1790,11 @@ IF ( LLOBSTROUT ) THEN
                     ENDDO
                     NOBSTRCT=NOBSTRCT+NIOBSLON
                   ENDDO
-                  DO I=ILONL,ILON
+                  DO I=YWINDOW_NS%ILONL,ILON
                     NIOBSLON=0
-                    DO J=ILATT,ILATB
+                    DO J=YWINDOW_NS%ILATT,YWINDOW_NS%ILATB
                       IF (IDEPTH(I,J) >= IBLOCKDPT(IX,K)) THEN
-                        NIOBSLON=ILATB-ILATT+1
+                        NIOBSLON=YWINDOW_NS%ILATB-YWINDOW_NS%ILATT+1
                         EXIT
                       ELSEIF (IDEPTH(I,J) >= ITHRSHOLD(IX,K) .AND. LLEXCLTHRSHOLD(IX,K)) THEN
                         NIOBSLON=NIOBSLON+1 
@@ -1697,37 +1805,7 @@ IF ( LLOBSTROUT ) THEN
                   IOBSRLON(IX,K,IS) = NINT((1._JWRU-REAL(NOBSTRCT,JWRU)/NTOTPTS)*NOOBSTRT)
                 ENDIF
 
-              ENDIF
-            ENDDO
-
-          ENDDO
-!$OMP END PARALLEL DO
-        ENDDO
-
-!       then search east-west and average 
-        DO IS=1,2
-!$OMP PARALLEL DO SCHEDULE(DYNAMIC,1) &
-!$OMP& PRIVATE(K,XLATT,XLATB,ILATT,ILATB,IX) &
-!$OMP& PRIVATE(XLON,XLONL,XLONR,ILONL,ILONR,NOBSTRCT,NBLOCKLAND) &
-!$OMP& PRIVATE(J,NIOBSLAT,LLAND,LREALLAND,I,LNSW,L1ST) &
-!$OMP& PRIVATE(NTOTPTS,ITEMPEW,XX)
-          DO K=1,NGY
-            XLATT=XLAT(K)+(IS-1)*DXDELLA
-            XLATB=XLAT(K)-(2-IS)*DXDELLA
-            IF ( DXDELLA < 0.125_JWRU) THEN
-              ILATT = INT((90.0_JWRU- XLATT)*INVRES) + 1
-              ILATB = INT((90.0_JWRU- XLATB)*INVRES) + 2
-            ELSE
-!             It was decided to not correct the double counting for low resolution (should be removed in future)
-              ILATT = NINT((90.0_JWRU- XLATT)*INVRES) + 1
-              ILATB = NINT((90.0_JWRU- XLATB)*INVRES) + 1
-            ENDIF
-            ILATT = MAX(1,MIN(ILATT,ILAT))
-            ILATB = MAX(1,MIN(ILATB,ILAT))
-            IF (ILATB == ILAT+1) ILATB=ILAT
-
-            DO IX=1,NLONRGG(K)
-              IF (LLSM(IX,K)) THEN
+!               Then search east-west and average at the same sea point.
                 XLON=DAMOWEP + REAL(IX-1,JWRU)*ZDELLO(K)
                 IF (IS == 1) THEN
                   XLONL=XLON + RESOL
@@ -1743,18 +1821,21 @@ IF ( LLOBSTROUT ) THEN
                   XLONR=XLONR-360._JWRU
                 ENDIF
 
-                ILONL = NINT((XLONL + 180._JWRU)*INVRES) + 1
-                ILONR = NINT((XLONR + 180._JWRU)*INVRES) + 1
+                YWINDOW_EW%ILONL = NINT((XLONL + 180._JWRU)*INVRES) + 1
+                YWINDOW_EW%ILONR = NINT((XLONR + 180._JWRU)*INVRES) + 1
 
                 NOBSTRCT=0
 
-                IF (ILONL <= ILONR) THEN
+                IF (ETOPO1_WINDOW_IS_CLEAR(YWINDOW_EW, &
+     &              IBLOCKDPT(IX,K),ITHRSHOLD(IX,K),LLEXCLTHRSHOLD(IX,K))) THEN
+                  ITEMPEW=NOOBSTRT
+                ELSEIF (YWINDOW_EW%ILONL <= YWINDOW_EW%ILONR) THEN
                   NBLOCKLAND=0
-                  DO J=ILATT,ILATB
+                  DO J=YWINDOW_EW%ILATT,YWINDOW_EW%ILATB
                     NIOBSLAT=0
                     LLAND=.FALSE.
                     LREALLAND=.FALSE.
-                    DO I=ILONL,ILONR
+                    DO I=YWINDOW_EW%ILONL,YWINDOW_EW%ILONR
                       IF (IDEPTH(I,J) >= IBLOCKDPT(IX,K) ) THEN
 !                     IF LAND THEN THE FULL LONGITUDE IS BLOCKED
 !                     IF THERE IS A SWITCH BACK TO SEA OR VICE VERSA
@@ -1775,28 +1856,28 @@ IF ( LLOBSTROUT ) THEN
                     IF (LLAND) THEN
                       IF (LREALLAND) THEN
                         LNSW=.TRUE.  
-                        IF (IDEPTH(ILONL,J) >= IBLOCKDPT(IX,K) ) THEN
+                        IF (IDEPTH(YWINDOW_EW%ILONL,J) >= IBLOCKDPT(IX,K) ) THEN
                           L1ST=.TRUE.
                         ELSE
                           L1ST=.FALSE.
                         ENDIF
-                        DO I=ILONL+1,ILONR
+                        DO I=YWINDOW_EW%ILONL+1,YWINDOW_EW%ILONR
                           IF ( ((IDEPTH(I,J) >= IBLOCKDPT(IX,K)) .NEQV. L1ST) .AND. LNSW ) THEN
                             LNSW=.FALSE.
                           ENDIF
                           IF ( ((IDEPTH(I,J) >= IBLOCKDPT(IX,K)) .EQV. L1ST) .AND. .NOT. LNSW ) THEN
 !                           LAND IS BLOCKING
-                            NIOBSLAT=IREINF*(ILONR-ILONL+1)
+                            NIOBSLAT=IREINF*(YWINDOW_EW%ILONR-YWINDOW_EW%ILONL+1)
                             NBLOCKLAND=NBLOCKLAND+1
                             EXIT
                           ENDIF
                         ENDDO
-                        IF (LNSW) NIOBSLAT=ILONR-ILONL+1
+                        IF (LNSW) NIOBSLAT=YWINDOW_EW%ILONR-YWINDOW_EW%ILONL+1
                       ELSE
                         IF (PERCENTSHALLOW(IX,K) > PSHALLOWTRHS) THEN
-                          NIOBSLAT=ILONR-ILONL+1
+                          NIOBSLAT=YWINDOW_EW%ILONR-YWINDOW_EW%ILONL+1
                         ELSEIF (PERCENTLAND(IX,K) < PLANDTRHS) THEN
-                          NIOBSLAT=IREINF*(ILONR-ILONL+1)
+                          NIOBSLAT=IREINF*(YWINDOW_EW%ILONR-YWINDOW_EW%ILONL+1)
                           NBLOCKLAND=NBLOCKLAND+1
                         ELSE
                           NIOBSLAT=0
@@ -1807,24 +1888,24 @@ IF ( LLOBSTROUT ) THEN
                     NOBSTRCT=NOBSTRCT+NIOBSLAT
                   ENDDO
 
-                  NTOTPTS=(ILATB-ILATT+1)*(ILONR-ILONL+1)+              &
-     &                    (IREINF-1)*NBLOCKLAND*(ILONR-ILONL+1)
+                  NTOTPTS=(YWINDOW_EW%ILATB-YWINDOW_EW%ILATT+1)*(YWINDOW_EW%ILONR-YWINDOW_EW%ILONL+1)+              &
+     &                    (IREINF-1)*NBLOCKLAND*(YWINDOW_EW%ILONR-YWINDOW_EW%ILONL+1)
                   ITEMPEW=NINT((1._JWRU-REAL(NOBSTRCT,JWRU)/NTOTPTS)*NOOBSTRT)
                 ELSE
-                  NTOTPTS=(ILATB-ILATT+1)*(ILONR+ILON-ILONL+1)
-                  DO J=ILATT,ILATB
+                  NTOTPTS=(YWINDOW_EW%ILATB-YWINDOW_EW%ILATT+1)*(YWINDOW_EW%ILONR+ILON-YWINDOW_EW%ILONL+1)
+                  DO J=YWINDOW_EW%ILATT,YWINDOW_EW%ILATB
                     NIOBSLAT=0
-                    DO I=1,ILONR
+                    DO I=1,YWINDOW_EW%ILONR
                       IF (IDEPTH(I,J) >= IBLOCKDPT(IX,K)) THEN
-                        NIOBSLAT=ILONR+ILON-ILONL+1
+                        NIOBSLAT=YWINDOW_EW%ILONR+ILON-YWINDOW_EW%ILONL+1
                         GOTO 3333 
                       ELSEIF (IDEPTH(I,J) >= ITHRSHOLD(IX,K) .AND. LLEXCLTHRSHOLD(IX,K)) THEN
                         NIOBSLAT=NIOBSLAT+1 
                       ENDIF
                     ENDDO
-                    DO I=ILONL,ILON
+                    DO I=YWINDOW_EW%ILONL,ILON
                       IF (IDEPTH(I,J) >= IBLOCKDPT(IX,K)) THEN
-                        NIOBSLAT=ILONR+ILON-ILONL+1
+                        NIOBSLAT=YWINDOW_EW%ILONR+ILON-YWINDOW_EW%ILONL+1
                         EXIT
                       ELSEIF (IDEPTH(I,J) >= ITHRSHOLD(IX,K) .AND. LLEXCLTHRSHOLD(IX,K)) THEN
                         NIOBSLAT=NIOBSLAT+1 
@@ -1842,8 +1923,8 @@ IF ( LLOBSTROUT ) THEN
               ENDIF
             ENDDO
           ENDDO
-!$OMP END PARALLEL DO
         ENDDO
+!$OMP END PARALLEL DO
 
 
 !       GRID CORNER POINT OBSTRUCTIONS (for IPROPAGS = 2)
@@ -1853,16 +1934,17 @@ IF ( LLOBSTROUT ) THEN
 !       IS=3 is for the southwest-northeast advection
 !       IS=4 is for the northwest-southeast advection
 
+        CALL REPORT_TIMING('Obstruction southwest-northeast', ITIMER_OBSTRUCTION)
         WRITE(IU06,*) 'CREATE GRID CORNER OBSTRUCTIONS '
 
-!       first search north-south
-        DO IS=1,4
+!       Compute both component scans at each sea point before averaging.
 !$OMP PARALLEL DO SCHEDULE(DYNAMIC,1) &
-!$OMP& PRIVATE(K,KT,KB,STEPT,STEPB,XLATT,XLATB,ILATT,ILATB,IX) &
-!$OMP& PRIVATE(XLON,XLONL,XLONR,ILONL,ILONR,NOBSTRCT,NBLOCKLAND) &
-!$OMP& PRIVATE(I,NIOBSLON,LLAND,LREALLAND,J,LNSW,L1ST) &
-!$OMP& PRIVATE(NTOTPTS)
-          DO K=1,NGY
+!$OMP& PRIVATE(K,IS,YWINDOW_NS,YWINDOW_EW,KT,KB,STEPT,STEPB,XLATT,XLATB,IX) &
+!$OMP& PRIVATE(XLON,XLONL,XLONR,NOBSTRCT,NBLOCKLAND) &
+!$OMP& PRIVATE(I,NIOBSLON,NIOBSLAT,LLAND,LREALLAND,J,LNSW,L1ST) &
+!$OMP& PRIVATE(NTOTPTS,ITEMPEW,XX)
+        DO K=1,NGY
+          DO IS=1,4
             IF (IS == 1) THEN
               KT=K+1
               KB=K
@@ -1887,14 +1969,34 @@ IF ( LLOBSTROUT ) THEN
 
             XLATT=XLAT(KT)+STEPT
             XLATB=XLAT(KB)+STEPB
-            ILATT = NINT((90.0_JWRU- XLATT)*INVRES) + 1
-            ILATT = MAX(1,MIN(ILATT,ILAT))
-            ILATB = NINT((90.0_JWRU- XLATB)*INVRES) + 1
-            ILATB = MAX(1,MIN(ILATB,ILAT))
-            IF (ILATB == ILAT+1) ILATB=ILAT
+            YWINDOW_NS%ILATT = NINT((90.0_JWRU- XLATT)*INVRES) + 1
+            YWINDOW_NS%ILATT = MAX(1,MIN(YWINDOW_NS%ILATT,ILAT))
+            YWINDOW_NS%ILATB = NINT((90.0_JWRU- XLATB)*INVRES) + 1
+            YWINDOW_NS%ILATB = MAX(1,MIN(YWINDOW_NS%ILATB,ILAT))
+            IF (YWINDOW_NS%ILATB == ILAT+1) YWINDOW_NS%ILATB=ILAT
+
+            IF (IS == 1 .OR. IS == 4) THEN
+              XLATT=XLAT(K)+DXDELLA
+              XLATB=XLAT(K)
+            ELSE
+              XLATT=XLAT(K)
+              XLATB=XLAT(K)-DXDELLA
+            ENDIF
+            IF ( DXDELLA < 0.125_JWRU) THEN
+              YWINDOW_EW%ILATT = INT((90.0_JWRU- XLATT)*INVRES) + 1
+              YWINDOW_EW%ILATB = INT((90.0_JWRU- XLATB)*INVRES) + 2
+            ELSE
+!             It was decided to not correct the double counting for low resolution (should be removed in future)
+              YWINDOW_EW%ILATT = NINT((90.0_JWRU- XLATT)*INVRES) + 1
+              YWINDOW_EW%ILATB = NINT((90.0_JWRU- XLATB)*INVRES) + 1
+            ENDIF
+            YWINDOW_EW%ILATT = MAX(1,MIN(YWINDOW_EW%ILATT,ILAT))
+            YWINDOW_EW%ILATB = MAX(1,MIN(YWINDOW_EW%ILATB,ILAT))
+            IF (YWINDOW_EW%ILATB == ILAT+1) YWINDOW_EW%ILATB=ILAT
 
             DO IX=1,NLONRGG(K)
               IF (LLSM(IX,K)) THEN
+!               First search north-south.
                 XLON=DAMOWEP + REAL(IX-1,JWRU)*ZDELLO(K)
                 XLONL=XLON -((IS-1)/2)*ZDELLO(K)
                 IF (XLONL > 180._JWRU) THEN
@@ -1906,23 +2008,26 @@ IF ( LLOBSTROUT ) THEN
                 ENDIF
 
                 IF ( DXDELLA < 0.125_JWRU) THEN
-                  ILONL = INT((XLONL + 180._JWRU)*INVRES) + 1
-                  ILONR = INT((XLONR + 180._JWRU)*INVRES) + 2
+                  YWINDOW_NS%ILONL = INT((XLONL + 180._JWRU)*INVRES) + 1
+                  YWINDOW_NS%ILONR = INT((XLONR + 180._JWRU)*INVRES) + 2
                 ELSE
 !                 It was decided to not correct the double counting for low resolution (should be removed in future)
-                  ILONL = NINT((XLONL + 180._JWRU)*INVRES) + 1
-                  ILONR = NINT((XLONR + 180._JWRU)*INVRES) + 1
+                  YWINDOW_NS%ILONL = NINT((XLONL + 180._JWRU)*INVRES) + 1
+                  YWINDOW_NS%ILONR = NINT((XLONR + 180._JWRU)*INVRES) + 1
                 ENDIF
 
                 NOBSTRCT=0
 
-                IF (ILONL <= ILONR) THEN
+                IF (ETOPO1_WINDOW_IS_CLEAR(YWINDOW_NS, &
+     &              IBLOCKDPT(IX,K),ITHRSHOLD(IX,K),LLEXCLTHRSHOLD(IX,K))) THEN
+                  IOBSCOR(IX,K,IS)=NOOBSTRT
+                ELSEIF (YWINDOW_NS%ILONL <= YWINDOW_NS%ILONR) THEN
                   NBLOCKLAND=0
-                  DO I=ILONL,ILONR
+                  DO I=YWINDOW_NS%ILONL,YWINDOW_NS%ILONR
                     NIOBSLON=0
                     LLAND=.FALSE.
                     LREALLAND=.FALSE.
-                    DO J=ILATT,ILATB
+                    DO J=YWINDOW_NS%ILATT,YWINDOW_NS%ILATB
                       IF (IDEPTH(I,J) >= IBLOCKDPT(IX,K) ) THEN
 !                     IF LAND THEN THE FULL LONGITUDE IS BLOCKED
 !                     IF THERE IS A SWITCH BACK TO SEA OR VICE VERSA
@@ -1943,28 +2048,28 @@ IF ( LLOBSTROUT ) THEN
                     IF (LLAND) THEN
                       IF (LREALLAND) THEN
                         LNSW=.TRUE.  
-                        IF (IDEPTH(I,ILATT) >= IBLOCKDPT(IX,K)) THEN
+                        IF (IDEPTH(I,YWINDOW_NS%ILATT) >= IBLOCKDPT(IX,K)) THEN
                           L1ST=.TRUE.
                         ELSE
                           L1ST=.FALSE.
                         ENDIF
-                        DO J=ILATT+1,ILATB
+                        DO J=YWINDOW_NS%ILATT+1,YWINDOW_NS%ILATB
                           IF ( ((IDEPTH(I,J) >= IBLOCKDPT(IX,K)) .NEQV. L1ST) .AND. LNSW ) THEN
                             LNSW=.FALSE.
                           ENDIF
                           IF ( ((IDEPTH(I,J) >= IBLOCKDPT(IX,K)) .EQV. L1ST) .AND. .NOT. LNSW ) THEN
 !                           LAND IS BLOCKING
-                            NIOBSLON=IREINF*(ILATB-ILATT+1)
+                            NIOBSLON=IREINF*(YWINDOW_NS%ILATB-YWINDOW_NS%ILATT+1)
                             NBLOCKLAND=NBLOCKLAND+1
                             EXIT
                           ENDIF
                         ENDDO
-                        IF (LNSW) NIOBSLON=ILATB-ILATT+1
+                        IF (LNSW) NIOBSLON=YWINDOW_NS%ILATB-YWINDOW_NS%ILATT+1
                       ELSE
                         IF (PERCENTSHALLOW(IX,K) > PSHALLOWTRHS) THEN
-                          NIOBSLON=ILATB-ILATT+1
+                          NIOBSLON=YWINDOW_NS%ILATB-YWINDOW_NS%ILATT+1
                         ELSEIF (PERCENTLAND(IX,K) < PLANDTRHS) THEN
-                          NIOBSLON=IREINF*(ILATB-ILATT+1)
+                          NIOBSLON=IREINF*(YWINDOW_NS%ILATB-YWINDOW_NS%ILATT+1)
                           NBLOCKLAND=NBLOCKLAND+1
                         ELSE
                           NIOBSLON=0
@@ -1974,18 +2079,18 @@ IF ( LLOBSTROUT ) THEN
 
                     NOBSTRCT=NOBSTRCT+NIOBSLON
                   ENDDO
-                  NTOTPTS=(ILATB-ILATT+1)*(ILONR-ILONL+1)+              &
-     &                    (IREINF-1)*NBLOCKLAND*(ILATB-ILATT+1)
+                  NTOTPTS=(YWINDOW_NS%ILATB-YWINDOW_NS%ILATT+1)*(YWINDOW_NS%ILONR-YWINDOW_NS%ILONL+1)+              &
+     &                    (IREINF-1)*NBLOCKLAND*(YWINDOW_NS%ILATB-YWINDOW_NS%ILATT+1)
 
                   IOBSCOR(IX,K,IS) = NINT((1._JWRU-REAL(NOBSTRCT,JWRU)/NTOTPTS)*NOOBSTRT)
                   IOBSCOR(IX,K,IS) = MAX(IOBSCOR(IX,K,IS), 0)
                 ELSE
-                  NTOTPTS=(ILATB-ILATT+1)*(ILONR+ILON-ILONL+1)
-                  DO I=1,ILONR
+                  NTOTPTS=(YWINDOW_NS%ILATB-YWINDOW_NS%ILATT+1)*(YWINDOW_NS%ILONR+ILON-YWINDOW_NS%ILONL+1)
+                  DO I=1,YWINDOW_NS%ILONR
                     NIOBSLON=0
-                    DO J=ILATT,ILATB
+                    DO J=YWINDOW_NS%ILATT,YWINDOW_NS%ILATB
                       IF (IDEPTH(I,J) >= IBLOCKDPT(IX,K)) THEN
-                        NIOBSLON=ILATB-ILATT+1
+                        NIOBSLON=YWINDOW_NS%ILATB-YWINDOW_NS%ILATT+1
                         EXIT
                       ELSEIF (IDEPTH(I,J) >= ITHRSHOLD(IX,K) .AND. LLEXCLTHRSHOLD(IX,K)) THEN
                         NIOBSLON=NIOBSLON+1 
@@ -1993,11 +2098,11 @@ IF ( LLOBSTROUT ) THEN
                     ENDDO
                     NOBSTRCT=NOBSTRCT+NIOBSLON
                   ENDDO
-                  DO I=ILONL,ILON
+                  DO I=YWINDOW_NS%ILONL,ILON
                     NIOBSLON=0
-                    DO J=ILATT,ILATB
+                    DO J=YWINDOW_NS%ILATT,YWINDOW_NS%ILATB
                       IF (IDEPTH(I,J) >= IBLOCKDPT(IX,K)) THEN
-                        NIOBSLON=ILATB-ILATT+1
+                        NIOBSLON=YWINDOW_NS%ILATB-YWINDOW_NS%ILATT+1
                         EXIT
                       ELSEIF (IDEPTH(I,J) >= ITHRSHOLD(IX,K) .AND. LLEXCLTHRSHOLD(IX,K)) THEN
                         NIOBSLON=NIOBSLON+1 
@@ -2009,42 +2114,7 @@ IF ( LLOBSTROUT ) THEN
                   IOBSCOR(IX,K,IS) = MAX(IOBSCOR(IX,K,IS), 0)
                 ENDIF
 
-              ENDIF
-            ENDDO
-
-          ENDDO
-!$OMP END PARALLEL DO
-        ENDDO
-
-!       then search east-west and average 
-        DO IS=1,4
-!$OMP PARALLEL DO SCHEDULE(DYNAMIC,1) &
-!$OMP& PRIVATE(K,XLATT,XLATB,ILATT,ILATB,IX) &
-!$OMP& PRIVATE(XLON,XLONL,XLONR,ILONL,ILONR,NOBSTRCT,NBLOCKLAND) &
-!$OMP& PRIVATE(J,NIOBSLAT,LLAND,LREALLAND,I,LNSW,L1ST) &
-!$OMP& PRIVATE(NTOTPTS,ITEMPEW,XX)
-          DO K=1,NGY
-            IF (IS == 1 .OR. IS == 4) THEN
-              XLATT=XLAT(K)+DXDELLA
-              XLATB=XLAT(K)
-            ELSE
-              XLATT=XLAT(K)
-              XLATB=XLAT(K)-DXDELLA
-            ENDIF
-            IF ( DXDELLA < 0.125_JWRU) THEN
-              ILATT = INT((90.0_JWRU- XLATT)*INVRES) + 1
-              ILATB = INT((90.0_JWRU- XLATB)*INVRES) + 2
-            ELSE
-!             It was decided to not correct the double counting for low resolution (should be removed in future)
-              ILATT = NINT((90.0_JWRU- XLATT)*INVRES) + 1
-              ILATB = NINT((90.0_JWRU- XLATB)*INVRES) + 1
-            ENDIF
-            ILATT = MAX(1,MIN(ILATT,ILAT))
-            ILATB = MAX(1,MIN(ILATB,ILAT))
-            IF (ILATB == ILAT+1) ILATB=ILAT
-
-            DO IX=1,NLONRGG(K)
-              IF (LLSM(IX,K)) THEN
+!               Then search east-west and average at the same sea point.
                 XLON=DAMOWEP + REAL(IX-1,JWRU)*ZDELLO(K)
                 IF (IS == 1 .OR. IS == 2) THEN
                   XLONL=XLON + RESOL
@@ -2060,18 +2130,21 @@ IF ( LLOBSTROUT ) THEN
                   XLONR=XLONR-360._JWRU
                 ENDIF
 
-                ILONL = NINT((XLONL + 180._JWRU)*INVRES) + 1
-                ILONR = NINT((XLONR + 180._JWRU)*INVRES) + 1
+                YWINDOW_EW%ILONL = NINT((XLONL + 180._JWRU)*INVRES) + 1
+                YWINDOW_EW%ILONR = NINT((XLONR + 180._JWRU)*INVRES) + 1
 
                 NOBSTRCT=0
 
-                IF (ILONL <= ILONR) THEN
+                IF (ETOPO1_WINDOW_IS_CLEAR(YWINDOW_EW, &
+     &              IBLOCKDPT(IX,K),ITHRSHOLD(IX,K),LLEXCLTHRSHOLD(IX,K))) THEN
+                  ITEMPEW=NOOBSTRT
+                ELSEIF (YWINDOW_EW%ILONL <= YWINDOW_EW%ILONR) THEN
                   NBLOCKLAND=0
-                  DO J=ILATT,ILATB
+                  DO J=YWINDOW_EW%ILATT,YWINDOW_EW%ILATB
                     NIOBSLAT=0
                     LLAND=.FALSE.
                     LREALLAND=.FALSE.
-                    DO I=ILONL,ILONR
+                    DO I=YWINDOW_EW%ILONL,YWINDOW_EW%ILONR
                       IF (IDEPTH(I,J) >= IBLOCKDPT(IX,K) ) THEN
 !                     IF LAND THEN THE FULL LONGITUDE IS BLOCKED
 !                     IF THERE IS A SWITCH BACK TO SEA OR VICE VERSA
@@ -2092,28 +2165,28 @@ IF ( LLOBSTROUT ) THEN
                     IF (LLAND) THEN
                       IF (LREALLAND) THEN
                         LNSW=.TRUE.  
-                        IF (IDEPTH(ILONL,J) >= IBLOCKDPT(IX,K) ) THEN
+                        IF (IDEPTH(YWINDOW_EW%ILONL,J) >= IBLOCKDPT(IX,K) ) THEN
                           L1ST=.TRUE.
                         ELSE
                           L1ST=.FALSE.
                         ENDIF
-                        DO I=ILONL+1,ILONR
+                        DO I=YWINDOW_EW%ILONL+1,YWINDOW_EW%ILONR
                           IF ( ((IDEPTH(I,J) >= IBLOCKDPT(IX,K)) .NEQV. L1ST) .AND. LNSW ) THEN
                             LNSW=.FALSE.
                           ENDIF
                           IF ( ((IDEPTH(I,J) >= IBLOCKDPT(IX,K)) .EQV. L1ST) .AND. .NOT. LNSW ) THEN
 !                           LAND IS BLOCKING
-                            NIOBSLAT=IREINF*(ILONR-ILONL+1)
+                            NIOBSLAT=IREINF*(YWINDOW_EW%ILONR-YWINDOW_EW%ILONL+1)
                             NBLOCKLAND=NBLOCKLAND+1
                             EXIT
                           ENDIF
                         ENDDO
-                        IF (LNSW) NIOBSLAT=ILONR-ILONL+1
+                        IF (LNSW) NIOBSLAT=YWINDOW_EW%ILONR-YWINDOW_EW%ILONL+1
                       ELSE
                         IF (PERCENTSHALLOW(IX,K) > PSHALLOWTRHS) THEN
-                          NIOBSLAT=ILONR-ILONL+1
+                          NIOBSLAT=YWINDOW_EW%ILONR-YWINDOW_EW%ILONL+1
                         ELSEIF (PERCENTLAND(IX,K) < PLANDTRHS) THEN
-                          NIOBSLAT=IREINF*(ILONR-ILONL+1)
+                          NIOBSLAT=IREINF*(YWINDOW_EW%ILONR-YWINDOW_EW%ILONL+1)
                           NBLOCKLAND=NBLOCKLAND+1
                         ELSE
                           NIOBSLAT=0
@@ -2124,24 +2197,24 @@ IF ( LLOBSTROUT ) THEN
                     NOBSTRCT=NOBSTRCT+NIOBSLAT
                   ENDDO
 
-                  NTOTPTS=(ILATB-ILATT+1)*(ILONR-ILONL+1)+              &
-     &                    (IREINF-1)*NBLOCKLAND*(ILONR-ILONL+1)
+                  NTOTPTS=(YWINDOW_EW%ILATB-YWINDOW_EW%ILATT+1)*(YWINDOW_EW%ILONR-YWINDOW_EW%ILONL+1)+              &
+     &                    (IREINF-1)*NBLOCKLAND*(YWINDOW_EW%ILONR-YWINDOW_EW%ILONL+1)
                   ITEMPEW=NINT((1._JWRU-REAL(NOBSTRCT,JWRU)/NTOTPTS)*NOOBSTRT)
                 ELSE
-                  NTOTPTS=(ILATB-ILATT+1)*(ILONR+ILON-ILONL+1)
-                  DO J=ILATT,ILATB
+                  NTOTPTS=(YWINDOW_EW%ILATB-YWINDOW_EW%ILATT+1)*(YWINDOW_EW%ILONR+ILON-YWINDOW_EW%ILONL+1)
+                  DO J=YWINDOW_EW%ILATT,YWINDOW_EW%ILATB
                     NIOBSLAT=0
-                    DO I=1,ILONR
+                    DO I=1,YWINDOW_EW%ILONR
                       IF (IDEPTH(I,J) >= IBLOCKDPT(IX,K)) THEN
-                        NIOBSLAT=ILONR+ILON-ILONL+1
+                        NIOBSLAT=YWINDOW_EW%ILONR+ILON-YWINDOW_EW%ILONL+1
                         GOTO 4444 
                       ELSEIF (IDEPTH(I,J) >= ITHRSHOLD(IX,K) .AND. LLEXCLTHRSHOLD(IX,K)) THEN
                         NIOBSLAT=NIOBSLAT+1 
                       ENDIF
                     ENDDO
-                    DO I=ILONL,ILON
+                    DO I=YWINDOW_EW%ILONL,ILON
                       IF (IDEPTH(I,J) >= IBLOCKDPT(IX,K)) THEN
-                        NIOBSLAT=ILONR+ILON-ILONL+1
+                        NIOBSLAT=YWINDOW_EW%ILONR+ILON-YWINDOW_EW%ILONL+1
                         EXIT
                       ELSEIF (IDEPTH(I,J) >= ITHRSHOLD(IX,K) .AND. LLEXCLTHRSHOLD(IX,K)) THEN
                         NIOBSLAT=NIOBSLAT+1 
@@ -2160,9 +2233,10 @@ IF ( LLOBSTROUT ) THEN
               ENDIF
             ENDDO
           ENDDO
-!$OMP END PARALLEL DO
         ENDDO
+!$OMP END PARALLEL DO
 
+        CALL REPORT_TIMING('Obstruction corners', ITIMER_OBSTRUCTION)
         ENDIF ! end if xdella too small, do not compute obstructions
 
 
@@ -2303,17 +2377,15 @@ IF ( LLOBSTROUT ) THEN
               STEPLAT=0.25_JWRU*DXDELLA
             ENDIF 
             DO K=1,NGY
-               DO IX=1,NLONRGG(K)
-                 XLON=DAMOWEP + REAL(IX-1,JWRU)*ZDELLO(K)
-                 IF (XLON > 180._JWRU) THEN
-                   XLON=XLON-360._JWRU
-                 ENDIF
+              DO IX=1,NLONRGG(K)
+                XLON=DAMOWEP + REAL(IX-1,JWRU)*ZDELLO(K)
+                IF (XLON > 180._JWRU) XLON=XLON-360._JWRU
                 IF (ALATB <= XLAT(K) .AND. XLAT(K) <= ALATT .AND.       &
      &              ALONL <= XLON .AND. XLON <= ALONR ) THEN
-                   IF (LLSM(IX,K) .AND. IOBSRLAT(IX,K,IS) < NOOBSTRT ) THEN
-                      WRITE(IUNIT,'(2(1X,F8.3),1X,I4)')                 &
+                  IF (LLSM(IX,K) .AND. IOBSRLAT(IX,K,IS) < NOOBSTRT ) THEN
+                    WRITE(IUNIT,'(2(1X,F8.3),1X,I4)')                 &
      &                XLON,XLAT(K)+STEPLAT,IOBSRLAT(IX,K,IS)
-                   ENDIF
+                  ENDIF
                 ENDIF
               ENDDO
             ENDDO
@@ -2327,17 +2399,17 @@ IF ( LLOBSTROUT ) THEN
               STEPLON=0.25_JWRU*DXDELLO
             ENDIF 
             DO K=1,NGY
-               DO IX=1,NLONRGG(K)
-                 XLON=DAMOWEP + REAL(IX-1,JWRU)*ZDELLO(K)
-                 IF (XLON > 180._JWRU) THEN
-                   XLON=XLON-360._JWRU
-                 ENDIF
+              DO IX=1,NLONRGG(K)
+                XLON=DAMOWEP + REAL(IX-1,JWRU)*ZDELLO(K)
+                IF (XLON > 180._JWRU) THEN
+                  XLON=XLON-360._JWRU
+                ENDIF
                 IF (ALATB <= XLAT(K) .AND. XLAT(K) <= ALATT .AND.       &
      &             ALONL <= XLON .AND. XLON <= ALONR ) THEN
-                   IF (LLSM(IX,K) .AND. IOBSRLON(IX,K,IS) < NOOBSTRT ) THEN
-                      WRITE(IUNIT,'(2(1X,F8.3),1X,I4)')                 &
+                  IF (LLSM(IX,K) .AND. IOBSRLON(IX,K,IS) < NOOBSTRT ) THEN
+                    WRITE(IUNIT,'(2(1X,F8.3),1X,I4)')                 &
      &                XLON+STEPLON,XLAT(K),IOBSRLON(IX,K,IS)
-                   ENDIF
+                  ENDIF
                 ENDIF
               ENDDO
             ENDDO
@@ -2351,17 +2423,17 @@ IF ( LLOBSTROUT ) THEN
               STEPLON=0.25_JWRU*DXDELLO
             ENDIF 
             DO K=1,NGY
-               DO IX=1,NLONRGG(K)
-                 XLON=DAMOWEP + REAL(IX-1,JWRU)*ZDELLO(K)
-                 IF (XLON > 180._JWRU) THEN
-                   XLON=XLON-360._JWRU
-                 ENDIF
+              DO IX=1,NLONRGG(K)
+                XLON=DAMOWEP + REAL(IX-1,JWRU)*ZDELLO(K)
+                IF (XLON > 180._JWRU) THEN
+                  XLON=XLON-360._JWRU
+                ENDIF
                 IF (ALATB <= XLAT(K) .AND. XLAT(K) <= ALATT .AND.       &
      &              ALONL <= XLON .AND. XLON <= ALONR ) THEN
-                   IF (LLSM(IX,K) .AND. IOBSRLON(IX,K,IS) < NOOBSTRT ) THEN
-                      WRITE(IUNIT,'(2(1X,F8.3),1X,I4)')                 &
+                  IF (LLSM(IX,K) .AND. IOBSRLON(IX,K,IS) < NOOBSTRT ) THEN
+                    WRITE(IUNIT,'(2(1X,F8.3),1X,I4)')                 &
      &                XLON+STEPLON,XLAT(K),IOBSCOR(IX,K,IS)
-                   ENDIF
+                  ENDIF
                 ENDIF
               ENDDO
             ENDDO
@@ -2379,106 +2451,42 @@ IF ( LLOBSTROUT ) THEN
           CALL KTOOBS(IU06)
 
 
-          DO IP = 0, NPROPAGS 
+!         Encode each distinct message once, possibly concurrently, then
+!         write all messages serially in the original order.
+          NJOBS = 0
+          DO IP = 0, NPROPAGS
             DO IANG = 1, NANG
-
-              IS = KTOIS(IANG,IP)
-
-              IF ( IS > 0 .AND. LLOBSTRON ) THEN
-                IOBSRT = KTOOBSTRUCT(IANG,IP) 
-                SELECT CASE(IOBSRT)
-
-                CASE(1)
-!$OMP PARALLEL DO SCHEDULE(DYNAMIC,1) PRIVATE(K,KNS,IX)
-                  DO K=1,NGY
-                    KNS=NGY-K+1
-                    DO IX=1,NLONRGG(K)
-                      FIELD(IX,KNS) = REAL(ILSM(IX,K)*IOBSLAT(IX,K,IS),JWRB) * ZCONV  + (1-ILSM(IX,K))*ZMISS
-                    ENDDO
-                  ENDDO
-!$OMP END PARALLEL DO
-
-                CASE(2)
-!$OMP PARALLEL DO SCHEDULE(DYNAMIC,1) PRIVATE(K,KNS,IX)
-                  DO K=1,NGY
-                    KNS=NGY-K+1
-                    DO IX=1,NLONRGG(K)
-                      FIELD(IX,KNS) = REAL(ILSM(IX,K)*IOBSLON(IX,K,IS),JWRB) * ZCONV  + (1-ILSM(IX,K))*ZMISS
-                    ENDDO
-                  ENDDO
-!$OMP END PARALLEL DO
-
-                CASE(3)
-!$OMP PARALLEL DO SCHEDULE(DYNAMIC,1) PRIVATE(K,KNS,IX)
-                  DO K=1,NGY
-                    KNS=NGY-K+1
-                    DO IX=1,NLONRGG(K)
-                      FIELD(IX,KNS) = REAL(ILSM(IX,K)*IOBSRLAT(IX,K,IS),JWRB) * ZCONV  + (1-ILSM(IX,K))*ZMISS
-                    ENDDO
-                  ENDDO
-!$OMP END PARALLEL DO
-
-                CASE(4)
-!$OMP PARALLEL DO SCHEDULE(DYNAMIC,1) PRIVATE(K,KNS,IX)
-                  DO K=1,NGY
-                    KNS=NGY-K+1
-                    DO IX=1,NLONRGG(K)
-                      FIELD(IX,KNS) = REAL(ILSM(IX,K)*IOBSRLON(IX,K,IS),JWRB) * ZCONV  + (1-ILSM(IX,K))*ZMISS
-                    ENDDO
-                  ENDDO
-!$OMP END PARALLEL DO
-
-                CASE(5)
-!$OMP PARALLEL DO SCHEDULE(DYNAMIC,1) PRIVATE(K,KNS,IX)
-                  DO K=1,NGY
-                    KNS=NGY-K+1
-                    DO IX=1,NLONRGG(K)
-                      FIELD(IX,KNS) = REAL(ILSM(IX,K)*IOBSCOR(IX,K,IS),JWRB) * ZCONV  + (1-ILSM(IX,K))*ZMISS
-                    ENDDO
-                  ENDDO
-!$OMP END PARALLEL DO
-
-                END SELECT
-
-              ELSEIF ( IS <= 0 ) THEN
-!$OMP PARALLEL DO SCHEDULE(DYNAMIC,1) PRIVATE(K,KNS,IX)
-                DO K=1,NGY
-                  KNS=NGY-K+1
-                  DO IX=1,NLONRGG(K)
-                    FIELD(IX,KNS) = ZMISS
-                  ENDDO
-                ENDDO
-!$OMP END PARALLEL DO
-
-              ELSE
-!$OMP PARALLEL DO SCHEDULE(DYNAMIC,1) PRIVATE(K,KNS,IX)
-                DO K=1,NGY
-                  KNS=NGY-K+1
-                  DO IX=1,NLONRGG(K)
-                    FIELD(IX,KNS) = 1.0_JWRB
-                  ENDDO
-                ENDDO
-!$OMP END PARALLEL DO
-
-
-              ENDIF 
-
-              ITEST = 0
-              ITABLE=140
-              IPARAM=KPARAM_SUBGRIG !! use the parameter id of the model bathymetry to insure the same interpolation method between the 2
-              IZLEV=0
-              ITMIN=0
-              ITMAX=0
-              CDATE=CDATECLIM
-              IFCST=0
-
-
-              CALL WGRIBENOUT(IU06, ITEST, NGX, NGY, FIELD,                   &
-     &                        ITABLE, IPARAM, IZLEV, ITMIN, ITMAX, IANG , M,  &
-     &                        CDATE, IFCST, MARSTYPE, LFDB, IU08(IP))
-
+              IF (IP == 0 .OR. KTOIS(IANG,IP) /= KTOIS(IANG,0) .OR. &
+     &            KTOOBSTRUCT(IANG,IP) /= KTOOBSTRUCT(IANG,0)) THEN
+                NJOBS = NJOBS + 1
+                IJOBANG(NJOBS) = IANG
+                IJOBIP(NJOBS) = IP
+              ENDIF
             ENDDO
           ENDDO
+
+!$OMP PARALLEL DO IF(LLGRIB_THREADSAFE) SCHEDULE(DYNAMIC,1) PRIVATE(IJOB)
+          DO IJOB = 1, NJOBS
+            CALL ENCODE_OBSTRUCTION_MESSAGE(IJOBANG(IJOB), IJOBIP(IJOB), M, &
+     &                                      FIELD(:,:,OML_MY_THREAD()), &
+     &                                      YGRIB_MESSAGES(IJOBANG(IJOB),IJOBIP(IJOB)))
+          ENDDO
+!$OMP END PARALLEL DO
+
+          CALL REPORT_TIMING('Obstruction output encoding', ITIMER_OBSTRUCTION)
+
+          DO IP = 0, NPROPAGS
+            DO IANG = 1, NANG
+              IF (IP == 0 .OR. KTOIS(IANG,IP) /= KTOIS(IANG,0) .OR. &
+     &            KTOOBSTRUCT(IANG,IP) /= KTOOBSTRUCT(IANG,0)) THEN
+                CALL IGRIB_WRITE_BYTES(IU08(IP),YGRIB_MESSAGES(IANG,IP)%WORDS,YGRIB_MESSAGES(IANG,IP)%BYTES)
+              ELSE
+                CALL IGRIB_WRITE_BYTES(IU08(IP),YGRIB_MESSAGES(IANG,0)%WORDS,YGRIB_MESSAGES(IANG,0)%BYTES)
+              ENDIF
+            ENDDO
+          ENDDO
+
+          CALL REPORT_TIMING('Obstruction output writing', ITIMER_OBSTRUCTION)
 
         ELSE
 !         BINARY OUTPUT
@@ -2523,10 +2531,17 @@ IF ( LLOBSTROUT ) THEN
             ENDDO
           ENDDO
 
+          CALL REPORT_TIMING('Obstruction output', ITIMER_OBSTRUCTION)
+
         ENDIF  ! LLGRIBOUT
 
       ENDDO ! END LOOP ON FREQUENCIES
 
+      DEALLOCATE(YGRIB_MESSAGES)
+      DEALLOCATE(IJOBANG)
+      DEALLOCATE(IJOBIP)
+      IF (ALLOCATED(FIELD)) DEALLOCATE(FIELD)
+      IF (ALLOCATED(ITILEMAX)) DEALLOCATE(ITILEMAX)
 
       IF ( LLGRIBOUT ) THEN
         DO IP = 0, NPROPAGS 
@@ -2536,6 +2551,274 @@ IF ( LLOBSTROUT ) THEN
 
       CALL FLUSH(IU06)
 
+      CALL REPORT_TIMING('Obstructions', ITIMER_PHASE)
+
 ENDIF  !!! LLOBSTROUT
+
+CALL REPORT_TIMING('Total', ITIMER_START)
+
+CONTAINS
+
+!     Return true only if the ETOPO1 window cannot contain blocking points.
+!     Tile maxima cover a superset of the window, so a false result requires
+!     the original scan. Equality with either active threshold can block.
+!     A wrapped window covers longitudes [1,ILONR] and [ILONL,ILON].
+      PURE LOGICAL FUNCTION ETOPO1_WINDOW_IS_CLEAR(YDWINDOW, KBLOCK, KTHRESH, LDTHRESH)
+        TYPE(ETOPO1_WINDOW), INTENT(IN) :: YDWINDOW ! inclusive ETOPO1 index bounds
+        INTEGER(KIND=JWIM), INTENT(IN) :: KBLOCK    ! elevation treated as fully blocking
+        INTEGER(KIND=JWIM), INTENT(IN) :: KTHRESH   ! elevation threshold for partial blocking
+        LOGICAL, INTENT(IN) :: LDTHRESH             ! whether partial blocking is active
+        INTEGER(KIND=JWIM) :: ITILEL, ITILER, JTILET, JTILEB, I_LOC, J_LOC, ITHRESH
+
+        ETOPO1_WINDOW_IS_CLEAR=.FALSE.
+        IF (.NOT. LLUSE_TILES) RETURN
+!       Legacy dateline bounds can extend beyond the indexed samples.
+!       Without complete tile coverage, retain the original scan.
+        IF (MIN(YDWINDOW%ILONL,YDWINDOW%ILONR) < 1 .OR. MAX(YDWINDOW%ILONL,YDWINDOW%ILONR) > ILON .OR. &
+     &      YDWINDOW%ILATT < 1 .OR. YDWINDOW%ILATB > ILAT .OR. YDWINDOW%ILATT > YDWINDOW%ILATB) RETURN
+        ITHRESH=KBLOCK
+        IF (LDTHRESH) ITHRESH=MIN(ITHRESH,KTHRESH)
+        ITILEL=(YDWINDOW%ILONL-1)/NTILE+1
+        ITILER=(YDWINDOW%ILONR-1)/NTILE+1
+        JTILET=(YDWINDOW%ILATT-1)/NTILE+1
+        JTILEB=(YDWINDOW%ILATB-1)/NTILE+1
+        IF (YDWINDOW%ILONL <= YDWINDOW%ILONR) THEN
+          DO J_LOC=JTILET,JTILEB
+            DO I_LOC=ITILEL,ITILER
+              IF (ITILEMAX(I_LOC,J_LOC) >= ITHRESH) RETURN
+            ENDDO
+          ENDDO
+        ELSE
+          DO J_LOC=JTILET,JTILEB
+            DO I_LOC=1,ITILER
+              IF (ITILEMAX(I_LOC,J_LOC) >= ITHRESH) RETURN
+            ENDDO
+            DO I_LOC=ITILEL,SIZE(ITILEMAX,1)
+              IF (ITILEMAX(I_LOC,J_LOC) >= ITHRESH) RETURN
+            ENDDO
+          ENDDO
+        ENDIF
+        ETOPO1_WINDOW_IS_CLEAR=.TRUE.
+      END FUNCTION ETOPO1_WINDOW_IS_CLEAR
+
+      SUBROUTINE READ_BINARY(CFILENAME, KOUTPUT, PLON, PLAT, KDEPTH)
+        CHARACTER(LEN=*), INTENT(IN) :: CFILENAME
+        INTEGER(KIND=JWIM), INTENT(IN) :: KOUTPUT
+        REAL(KIND=JWRU), INTENT(OUT) :: PLON(ILON), PLAT(ILAT)
+        INTEGER(KIND=JWIM), INTENT(OUT) :: KDEPTH(ILON,ILAT)
+        INTEGER(KIND=INT64) :: IINPUT_SIZE
+        INTEGER :: IINPUT_STATUS, IINPUT_UNIT
+        INTEGER(KIND=INT16) :: IDEPTH_ROW(ILON)
+        INTEGER(KIND=JWIM) :: ILON_INDEX, ILAT_INDEX
+        CHARACTER(LEN=256) :: CERROR
+
+        IF (FILE_STORAGE_SIZE /= 8) THEN
+          WRITE(KOUTPUT,*) 'ETOPO1 binary input requires 8-bit file storage units'
+          CALL ABORT1
+        ENDIF
+        OPEN(NEWUNIT=IINPUT_UNIT,FILE=CFILENAME,STATUS='OLD',ACTION='READ', &
+     &       ACCESS='STREAM',FORM='UNFORMATTED',CONVERT='BIG_ENDIAN', &
+     &       IOSTAT=IINPUT_STATUS,IOMSG=CERROR)
+        IF (IINPUT_STATUS /= 0) THEN
+          WRITE(KOUTPUT,*) 'Cannot open ', TRIM(CFILENAME), ': ', TRIM(CERROR)
+          CALL ABORT1
+        ENDIF
+        INQUIRE(UNIT=IINPUT_UNIT,SIZE=IINPUT_SIZE,IOSTAT=IINPUT_STATUS,IOMSG=CERROR)
+        IF (IINPUT_STATUS /= 0) THEN
+          WRITE(KOUTPUT,*) 'Cannot determine size of ', TRIM(CFILENAME), ': ', TRIM(CERROR)
+          CALL ABORT1
+        ENDIF
+        IF (IINPUT_SIZE /= 2_INT64*INT(ILON,INT64)*INT(ILAT,INT64)) THEN
+          WRITE(KOUTPUT,*) 'Incorrect size of ', TRIM(CFILENAME), ': ', IINPUT_SIZE, &
+     &                    '; expected ', 2_INT64*INT(ILON,INT64)*INT(ILAT,INT64)
+          CALL ABORT1
+        ENDIF
+        DO ILON_INDEX=1,ILON
+          PLON(ILON_INDEX)=ETOPO1_LONGITUDE(ILON_INDEX)
+        ENDDO
+        DO ILAT_INDEX=1,ILAT
+          PLAT(ILAT_INDEX)=ETOPO1_LATITUDE(ILAT_INDEX)
+          READ(IINPUT_UNIT,IOSTAT=IINPUT_STATUS,IOMSG=CERROR) IDEPTH_ROW
+          IF (IINPUT_STATUS /= 0) THEN
+            WRITE(KOUTPUT,*) 'Cannot read ', TRIM(CFILENAME), ' at latitude row ', &
+     &                      ILAT_INDEX, ': ', TRIM(CERROR)
+            CALL ABORT1
+          ENDIF
+          KDEPTH(:,ILAT_INDEX)=INT(IDEPTH_ROW,JWIM)
+        ENDDO
+        CLOSE(IINPUT_UNIT,IOSTAT=IINPUT_STATUS,IOMSG=CERROR)
+        IF (IINPUT_STATUS /= 0) THEN
+          WRITE(KOUTPUT,*) 'Cannot close ', TRIM(CFILENAME), ': ', TRIM(CERROR)
+          CALL ABORT1
+        ENDIF
+      END SUBROUTINE READ_BINARY
+
+      SUBROUTINE READ_ASCII(CFILENAME, KOUTPUT, PLON, PLAT, KDEPTH)
+        CHARACTER(LEN=*), INTENT(IN) :: CFILENAME
+        INTEGER(KIND=JWIM), INTENT(IN) :: KOUTPUT
+        REAL(KIND=JWRU), INTENT(OUT) :: PLON(ILON), PLAT(ILAT)
+        INTEGER(KIND=JWIM), INTENT(OUT) :: KDEPTH(ILON,ILAT)
+        INTEGER :: IINPUT_STATUS, IINPUT_UNIT
+        INTEGER(KIND=JWIM) :: ILON_INDEX, ILAT_INDEX
+        CHARACTER(LEN=256) :: CERROR
+
+        OPEN(NEWUNIT=IINPUT_UNIT,FILE=CFILENAME,STATUS='OLD',ACTION='READ', &
+     &       FORM='FORMATTED',IOSTAT=IINPUT_STATUS,IOMSG=CERROR)
+        IF (IINPUT_STATUS /= 0) THEN
+          WRITE(KOUTPUT,*) 'Cannot open ', TRIM(CFILENAME), ': ', TRIM(CERROR)
+          CALL ABORT1
+        ENDIF
+        DO ILAT_INDEX=1,ILAT
+          DO ILON_INDEX=1,ILON
+            READ(IINPUT_UNIT,*,IOSTAT=IINPUT_STATUS,IOMSG=CERROR) PLON(ILON_INDEX),PLAT(ILAT_INDEX),KDEPTH(ILON_INDEX,ILAT_INDEX)
+            IF (IINPUT_STATUS /= 0) THEN
+              IF (IS_IOSTAT_END(IINPUT_STATUS)) THEN
+                WRITE(KOUTPUT,*) 'Unexpected end of ', TRIM(CFILENAME)
+              ELSE
+                WRITE(KOUTPUT,*) 'Invalid input in ', TRIM(CFILENAME)
+              ENDIF
+              WRITE(KOUTPUT,*) 'At longitude/latitude indices ', ILON_INDEX, ILAT_INDEX, ': ', TRIM(CERROR)
+              CALL ABORT1
+            ENDIF
+          ENDDO
+        ENDDO
+        CLOSE(IINPUT_UNIT,IOSTAT=IINPUT_STATUS,IOMSG=CERROR)
+        IF (IINPUT_STATUS /= 0) THEN
+          WRITE(KOUTPUT,*) 'Cannot close ', TRIM(CFILENAME), ': ', TRIM(CERROR)
+          CALL ABORT1
+        ENDIF
+      END SUBROUTINE READ_ASCII
+
+!     Longitude for a 1-based ETOPO1 column index (1..21601), west to east.
+!     The nominal axis runs from -180 to +180 degrees in 1/60-degree steps.
+!     ETOPO1_Ice_g_int.xyz encodes coordinates to six significant decimal
+!     digits, with -2.498E-15 at the nominal zero column (10801).
+!     Integer rounding and the zero exception below reproduce the audited
+!     ASCII coordinates bit-for-bit when read as REAL(KIND=JWRU). Using the
+!     nominal axis directly would not be bit-identical to the ASCII input.
+      PURE FUNCTION ETOPO1_LONGITUDE(KINDEX) RESULT(PLON)
+        INTEGER(KIND=JWIM), INTENT(IN) :: KINDEX
+        REAL(KIND=JWRU) :: PLON
+        INTEGER(KIND=JWIM) :: INUMERATOR, ISCALE, IROUNDED
+
+        INUMERATOR=KINDEX-10801
+        IF (INUMERATOR == 0) THEN
+          PLON=-2.498E-15_JWRU
+        ELSE
+          ISCALE=1000
+          DO WHILE (ABS(INUMERATOR)*ISCALE < 6000000)
+            ISCALE=ISCALE*10
+          ENDDO
+          IROUNDED=(ABS(INUMERATOR)*ISCALE+30)/60
+          PLON=REAL(SIGN(IROUNDED,INUMERATOR),JWRU)/REAL(ISCALE,JWRU)
+        ENDIF
+      END FUNCTION ETOPO1_LONGITUDE
+
+!     Latitude for a 1-based ETOPO1 row index (1..10801), north to south.
+!     The nominal axis runs from +90 to -90 degrees in 1/60-degree steps.
+!     ETOPO1_Ice_g_int.xyz encodes coordinates to six significant decimal
+!     digits, with 1.9984E-14 at the nominal equator row (5401).
+!     Integer rounding and the equator exception below reproduce the audited
+!     ASCII coordinates bit-for-bit when read as REAL(KIND=JWRU). Using the
+!     nominal axis directly would not be bit-identical to the ASCII input.
+      PURE FUNCTION ETOPO1_LATITUDE(KINDEX) RESULT(PLAT)
+        INTEGER(KIND=JWIM), INTENT(IN) :: KINDEX
+        REAL(KIND=JWRU) :: PLAT
+        INTEGER(KIND=JWIM) :: INUMERATOR, ISCALE, IROUNDED
+
+        INUMERATOR=5401-KINDEX
+        IF (INUMERATOR == 0) THEN
+          PLAT=1.9984E-14_JWRU
+        ELSE
+          ISCALE=1000
+          DO WHILE (ABS(INUMERATOR)*ISCALE < 6000000)
+            ISCALE=ISCALE*10
+          ENDDO
+          IROUNDED=(ABS(INUMERATOR)*ISCALE+30)/60
+          PLAT=REAL(SIGN(IROUNDED,INUMERATOR),JWRU)/REAL(ISCALE,JWRU)
+        ENDIF
+      END FUNCTION ETOPO1_LATITUDE
+
+!     Encode the obstruction field for direction KANG and propagation scheme
+!     KP into YDMSG. PFIELD is work space; points beyond NLONRGG must be ZMISS.
+!     Called concurrently from an OpenMP region, so must only update its arguments.
+      SUBROUTINE ENCODE_OBSTRUCTION_MESSAGE(KANG, KP, KFRE, PFIELD, YDMSG)
+        INTEGER(KIND=JWIM), INTENT(IN) :: KANG, KP, KFRE    ! direction, propagation scheme, frequency
+        REAL(KIND=JWRB), INTENT(INOUT) :: PFIELD(NGX,NGY)   ! work space, north to south
+        TYPE(OBSTRUCTION_GRIB_MESSAGE), INTENT(INOUT) :: YDMSG ! encoded message
+        INTEGER(KIND=JWIM) :: IS_LOC    ! obstruction component index (KTOIS)
+        INTEGER(KIND=JWIM) :: IHANDLE   ! ecCodes handle, released before return
+
+        IS_LOC = KTOIS(KANG,KP)
+
+        IF ( IS_LOC > 0 .AND. LLOBSTRON ) THEN
+          SELECT CASE(KTOOBSTRUCT(KANG,KP))
+          CASE(1)
+            CALL FILL_OBSTRUCTION_FIELD(IOBSLAT(:,:,IS_LOC), PFIELD)
+          CASE(2)
+            CALL FILL_OBSTRUCTION_FIELD(IOBSLON(:,:,IS_LOC), PFIELD)
+          CASE(3)
+            CALL FILL_OBSTRUCTION_FIELD(IOBSRLAT(:,:,IS_LOC), PFIELD)
+          CASE(4)
+            CALL FILL_OBSTRUCTION_FIELD(IOBSRLON(:,:,IS_LOC), PFIELD)
+          CASE(5)
+            CALL FILL_OBSTRUCTION_FIELD(IOBSCOR(:,:,IS_LOC), PFIELD)
+          END SELECT
+        ELSEIF ( IS_LOC <= 0 ) THEN
+          CALL FILL_CONSTANT_FIELD(ZMISS, PFIELD)
+        ELSE
+          CALL FILL_CONSTANT_FIELD(1.0_JWRB, PFIELD)
+        ENDIF
+
+!       use the parameter id of the model bathymetry to insure the same interpolation method between the 2
+        CALL WGRIBENCODE_MODEL(IU06, 0, NGX, NGY, PFIELD, &
+     &                         140, KPARAM_SUBGRIG, 0, 0, 0, KANG, KFRE, &
+     &                         CDATECLIM, 0, MARSTYPE, IHANDLE)
+        CALL IGRIB_GET_MESSAGE_SIZE(IHANDLE,YDMSG%BYTES)
+        IF (ALLOCATED(YDMSG%WORDS)) DEALLOCATE(YDMSG%WORDS)
+        ALLOCATE(YDMSG%WORDS((YDMSG%BYTES+NPRECI-1)/NPRECI))
+        CALL IGRIB_GET_MESSAGE(IHANDLE,YDMSG%WORDS)
+        CALL IGRIB_RELEASE(IHANDLE)
+      END SUBROUTINE ENCODE_OBSTRUCTION_MESSAGE
+
+!     Convert obstruction coefficients KOBS (south to north, 0..NOOBSTRT)
+!     to PFIELD (north to south, 0..1), with ZMISS over land.
+      SUBROUTINE FILL_OBSTRUCTION_FIELD(KOBS, PFIELD)
+        INTEGER(KIND=JWIM), INTENT(IN) :: KOBS(NGX,NGY)
+        REAL(KIND=JWRB), INTENT(INOUT) :: PFIELD(NGX,NGY)
+        INTEGER(KIND=JWIM) :: K_LOC, IX_LOC
+
+        DO K_LOC=1,NGY
+          DO IX_LOC=1,NLONRGG(K_LOC)
+            PFIELD(IX_LOC,NGY-K_LOC+1) = REAL(ILSM(IX_LOC,K_LOC)*KOBS(IX_LOC,K_LOC),JWRB) * ZCONV &
+     &                                   + (1-ILSM(IX_LOC,K_LOC))*ZMISS
+          ENDDO
+        ENDDO
+      END SUBROUTINE FILL_OBSTRUCTION_FIELD
+
+!     Set all valid grid points of PFIELD to PVALUE.
+      SUBROUTINE FILL_CONSTANT_FIELD(PVALUE, PFIELD)
+        REAL(KIND=JWRB), INTENT(IN) :: PVALUE
+        REAL(KIND=JWRB), INTENT(INOUT) :: PFIELD(NGX,NGY)
+        INTEGER(KIND=JWIM) :: K_LOC
+
+        DO K_LOC=1,NGY
+          PFIELD(1:NLONRGG(K_LOC),NGY-K_LOC+1) = PVALUE
+        ENDDO
+      END SUBROUTINE FILL_CONSTANT_FIELD
+
+      SUBROUTINE REPORT_TIMING(CLABEL, KTIMER_START)
+        CHARACTER(LEN=*), INTENT(IN) :: CLABEL
+        INTEGER(KIND=INT64), INTENT(INOUT) :: KTIMER_START
+        INTEGER(KIND=INT64) :: ITIMER_NOW
+
+        CALL SYSTEM_CLOCK(COUNT=ITIMER_NOW)
+        IF (ITIMER_RATE > 0) THEN
+          WRITE(IU06,'(A,A,A,F12.3,A)') 'TIMING ', CLABEL, ': ', &
+     &      REAL(ITIMER_NOW-KTIMER_START,JWRU)/REAL(ITIMER_RATE,JWRU), ' s'
+          FLUSH(IU06)
+        ENDIF
+        KTIMER_START=ITIMER_NOW
+      END SUBROUTINE REPORT_TIMING
 
 END PROGRAM CREATE_BATHY_ETOPO1
