@@ -87,6 +87,7 @@ PROGRAM CREATE_BATHY_ETOPO1
 
 !**************************************************************************
 
+      USE ISO_FORTRAN_ENV, ONLY : INT64
       USE PARKIND_WAVE, ONLY : JWIM, JWRB, JWRU
 
       USE YOWCOUP  , ONLY : KCOUSTEP
@@ -181,6 +182,8 @@ PROGRAM CREATE_BATHY_ETOPO1
       INTEGER(KIND=JWIM) :: NOBSTRCT, NIOBSLON, NBLOCKLAND, NTOTPTS
       INTEGER(KIND=JWIM) :: INVRES
       INTEGER(KIND=JWIM) :: ITABLE, IPARAM, IZLEV, IFCST, ITEST, ITMIN, ITMAX
+      INTEGER(KIND=INT64) :: ITIMER_START, ITIMER_PHASE, ITIMER_RATE
+      INTEGER(KIND=INT64) :: ITIMER_OBSTRUCTION
 
       INTEGER(KIND=JWIM) :: IDUM(15)
       INTEGER(KIND=JWIM), DIMENSION(NREF) :: LEVEL, NDEPTH
@@ -239,6 +242,9 @@ PROGRAM CREATE_BATHY_ETOPO1
       LOGICAL, ALLOCATABLE, DIMENSION(:,:) :: LLSM
 
 !----------------------------------------------------------------------
+
+      CALL SYSTEM_CLOCK(COUNT=ITIMER_START, COUNT_RATE=ITIMER_RATE)
+      ITIMER_PHASE=ITIMER_START
 
       PRPLRADI=1.0_JWRB
       CALL INIWCST(PRPLRADI)
@@ -483,6 +489,8 @@ PROGRAM CREATE_BATHY_ETOPO1
       ALLOCATE(PERCENTLAND(NGX,NGY))
       ALLOCATE(PERCENTSHALLOW(NGX,NGY))
 
+      CALL REPORT_TIMING('Initialization', ITIMER_PHASE)
+
       OPEN(20,FILE='ETOPO1_Ice_g_int.xyz')
 
 !     READ INPUT DATA
@@ -493,6 +501,8 @@ PROGRAM CREATE_BATHY_ETOPO1
         ENDDO
       ENDDO
 101   CONTINUE
+
+      CALL REPORT_TIMING('ETOPO1 input', ITIMER_PHASE)
 
 !     OUTPUT ORIGINAL DATA SET ON SUB AREA
 
@@ -554,6 +564,8 @@ PROGRAM CREATE_BATHY_ETOPO1
         ENDDO
       ENDDO
       CALL FLUSH(IU06)
+
+      CALL REPORT_TIMING('Source corrections and diagnostics', ITIMER_PHASE)
 
 !     COMPUTE MEAN DEPTH 
 
@@ -672,6 +684,8 @@ PROGRAM CREATE_BATHY_ETOPO1
 
          ENDDO
       ENDDO
+
+      CALL REPORT_TIMING('Mean-depth calculation', ITIMER_PHASE)
 
 !     RESET TO LAND SEA POINTS THAT ARE NOT DEEP ENOUGH
       NPTS=0
@@ -815,6 +829,8 @@ PROGRAM CREATE_BATHY_ETOPO1
 
 
 
+CALL REPORT_TIMING('Depth postprocessing and output', ITIMER_PHASE)
+
 IF ( LLOBSTROUT ) THEN
 
 !     CREATE OBSTRUCTIONS COEFFICIENTS:
@@ -860,6 +876,8 @@ IF ( LLOBSTROUT ) THEN
 !     -------------------------
 
       DO M=1,NFRE_RED
+    WRITE(IU06,*) 'OBSTRUCTION FREQUENCY ', M
+    CALL SYSTEM_CLOCK(COUNT=ITIMER_OBSTRUCTION)
 
 !!!!    COMPUTE THE OBSTRUCTIONS ONLY WHEN IT IS MEANINGFUL
         IF (DXDELLA <= 2.0_JWRU*RESOL ) THEN
@@ -910,6 +928,7 @@ IF ( LLOBSTROUT ) THEN
 !       LOOP OVER ADEVECTION DIRECTIONS
 !       IS=1 is for the south-north advection
 !       IS=2 is for the north-south advection
+        CALL REPORT_TIMING('Obstruction thresholds', ITIMER_OBSTRUCTION)
         WRITE(IU06,*) 'CREATE NORTH-SOUTH OBSTRUCTIONS '
         DO IS=1,2
 !$OMP PARALLEL DO SCHEDULE(DYNAMIC,1) &
@@ -1088,6 +1107,7 @@ IF ( LLOBSTROUT ) THEN
 !       -----------------------
 !       IS=1 is for the west-east advection
 !       IS=2 is for the east-west advection
+  CALL REPORT_TIMING('Obstruction north-south', ITIMER_OBSTRUCTION)
         WRITE(IU06,*) 'CREATE EAST-WEST OBSTRUCTIONS '
         DO IS=1,2
 !$OMP PARALLEL DO SCHEDULE(DYNAMIC,1) &
@@ -1257,6 +1277,7 @@ IF ( LLOBSTROUT ) THEN
 !       IS=1 is for the southeast-northwest advection
 !       IS=2 is for the northwest-southeast advection
 
+        CALL REPORT_TIMING('Obstruction east-west', ITIMER_OBSTRUCTION)
         WRITE(IU06,*) 'CREATE NORTH-WEST-SOUTH-EAST OBSTRUCTIONS '
 
 !       first search north-south
@@ -1554,6 +1575,7 @@ IF ( LLOBSTROUT ) THEN
 !       IS=1 is for the southwest-northeast advection
 !       IS=2 is for the northeast-southwest advection
 
+        CALL REPORT_TIMING('Obstruction northwest-southeast', ITIMER_OBSTRUCTION)
         WRITE(IU06,*) 'CREATE SOUTH-WEST-NORTH-EAST OBSTRUCTIONS '
 
 !       first search north-south
@@ -1853,6 +1875,7 @@ IF ( LLOBSTROUT ) THEN
 !       IS=3 is for the southwest-northeast advection
 !       IS=4 is for the northwest-southeast advection
 
+        CALL REPORT_TIMING('Obstruction southwest-northeast', ITIMER_OBSTRUCTION)
         WRITE(IU06,*) 'CREATE GRID CORNER OBSTRUCTIONS '
 
 !       first search north-south
@@ -2163,6 +2186,7 @@ IF ( LLOBSTROUT ) THEN
 !$OMP END PARALLEL DO
         ENDDO
 
+        CALL REPORT_TIMING('Obstruction corners', ITIMER_OBSTRUCTION)
         ENDIF ! end if xdella too small, do not compute obstructions
 
 
@@ -2525,6 +2549,7 @@ IF ( LLOBSTROUT ) THEN
 
         ENDIF  ! LLGRIBOUT
 
+        CALL REPORT_TIMING('Obstruction output', ITIMER_OBSTRUCTION)
       ENDDO ! END LOOP ON FREQUENCIES
 
 
@@ -2536,6 +2561,26 @@ IF ( LLOBSTROUT ) THEN
 
       CALL FLUSH(IU06)
 
+      CALL REPORT_TIMING('Obstructions', ITIMER_PHASE)
+
 ENDIF  !!! LLOBSTROUT
+
+CALL REPORT_TIMING('Total', ITIMER_START)
+
+CONTAINS
+
+      SUBROUTINE REPORT_TIMING(CLABEL, KTIMER_START)
+        CHARACTER(LEN=*), INTENT(IN) :: CLABEL
+        INTEGER(KIND=INT64), INTENT(INOUT) :: KTIMER_START
+        INTEGER(KIND=INT64) :: ITIMER_NOW
+
+        CALL SYSTEM_CLOCK(COUNT=ITIMER_NOW)
+        IF (ITIMER_RATE > 0) THEN
+          WRITE(IU06,'(A,A,A,F12.3,A)') 'TIMING ', CLABEL, ': ', &
+     &      REAL(ITIMER_NOW-KTIMER_START,JWRU)/REAL(ITIMER_RATE,JWRU), ' s'
+          FLUSH(IU06)
+        ENDIF
+        KTIMER_START=ITIMER_NOW
+      END SUBROUTINE REPORT_TIMING
 
 END PROGRAM CREATE_BATHY_ETOPO1
