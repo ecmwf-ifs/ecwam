@@ -22,6 +22,8 @@
       INTEGER(KIND=JWIM) :: IMDLGRBID_G=108 
       INTEGER(KIND=JWIM) :: IMDLGRBID_M=208
 
+      INTEGER(KIND=JWIM) :: NGRIB_TABLES_VERSION=0 !! GRIB tablesVersion to use (0 for latest)
+
       INTEGER(KIND=JWIM) :: NDATE_TIME_WINDOW_END=0
       INTEGER(KIND=JWIM) :: NWINOFF
       INTEGER(KIND=JWIM) :: NGRIB_VERSION   ! grib version for output
