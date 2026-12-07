@@ -30,6 +30,7 @@ jobs:
         name:
           - ac-gpu nvhpc sp
           - ac-cpu intel sp
+          - ac-cpu intel dp no-cache
           - ac-cpu gnu sp
           - lumi-g rocm-afar omp-offload sp
 
@@ -82,6 +83,25 @@ jobs:
             modules: ~
             env_vars: {}
             build_options: --with-fckit --with-single-precision
+
+          # Exercise the normal tests with regenerated bathymetry instead of cached or downloaded products.
+          - name: ac-cpu intel dp no-cache
+            site: ac-batch
+            troika_user_secret: HPC_CI_SSH_USER
+            sbatch_options: |
+              #SBATCH --time=02:00:00
+              #SBATCH --nodes=1
+              #SBATCH --ntasks=4
+              #SBATCH --cpus-per-task=32
+              #SBATCH --hint=nomultithread
+              #SBATCH --mem=60GB
+              #SBATCH --qos=np
+            arch: ecmwf/hpc2020/intel/2021.4.0/hpcx-openmpi/2.9.0
+            modules: ~
+            env_vars:
+              ECWAM_REGENERATE_BATHYMETRY: "true"
+              ECWAM_DATA_DIR: $TMPDIR/ecwam-no-cache-data
+            build_options: --with-fckit
 
           - name: lumi-g rocm-afar omp-offload sp
             site: lumi
