@@ -54,7 +54,8 @@ SUBROUTINE PRESET_WGRIB_TEMPLATE(CT, IGRIB_HANDLE, LLCREATE, NBITSPERVALUE)
       USE YOWCOUP  , ONLY : LWCOUSAMEGRID
       USE YOWFRED  , ONLY : FR, TH
       USE YOWGRIBHD, ONLY : NTENCODE ,IMDLGRBID_G,IMDLGRBID_M, &
-                            NGRBRESI, NGRBRESS, LGRHDIFS, NSPEC2TMPD, NSPEC2TMPP
+                            NGRBRESI, NGRBRESS, LGRHDIFS, NSPEC2TMPD, NSPEC2TMPP, &
+                            NGRIB_TABLES_VERSION
       USE YOWGRIB_HANDLES , ONLY : NGRIB_HANDLE_IFS
       USE YOWMAP   , ONLY : IRGG     ,IQGAUSS  ,DAMOWEP   ,DAMOSOP   ,  &
      &            DAMOEAP  ,DAMONOP  ,DXDELLA  ,DXDELLO   ,NLONRGG   ,  &
@@ -149,8 +150,12 @@ IF (LHOOK) CALL DR_HOOK('PRESET_WGRIB_TEMPLATE',0,ZHOOK_HANDLE)
 !     -----------------------------
       IF (.NOT. LGRHDIFS .OR. LLCRT) THEN
 
-        ! Use latest tables version for the GRIB-2 samples
-        CALL IGRIB_GET_VALUE(IGRIB_HANDLE,'tablesVersionLatest', ISPEC2TAB)
+        ! Use latest tables version for the GRIB-2 samples, unless overridden
+        IF (NGRIB_TABLES_VERSION == 0) THEN
+          CALL IGRIB_GET_VALUE(IGRIB_HANDLE,'tablesVersionLatest', ISPEC2TAB)
+        ELSE
+          ISPEC2TAB = NGRIB_TABLES_VERSION
+        ENDIF
         CALL IGRIB_SET_VALUE(IGRIB_HANDLE,'tablesVersion', ISPEC2TAB)
 
         IF (CT == "S") THEN
