@@ -1,5 +1,8 @@
 name: build
 
+permissions:
+  contents: read
+
 # Controls when the action will run
 on:
 
@@ -249,9 +252,3 @@ jobs:
 
         echo "+ ecwam --info"
         ecwam --info
-
-#    - name: Codecov Upload
-#      if: steps.build-test.outputs.coverage_file
-#      uses: codecov/codecov-action@v2
-#      with:
-#        files: ${{ steps.build-test.outputs.coverage_file }}
