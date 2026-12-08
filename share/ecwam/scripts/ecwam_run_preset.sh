@@ -179,7 +179,7 @@ ln -sf ../config.yml config.yml
 #. Verify that all input files produced are available
 #.###################################################
 
-find_preproc_files
+find_preproc_files wam_grid_tables
 
 ln -sf ${RUN_DIR}/wam_grid_tables ${WORK_DIR}/wam_grid_tables
 

@@ -88,7 +88,7 @@ PROGRAM CREATE_BATHY_ETOPO1
 
 !**************************************************************************
 
-      USE ISO_FORTRAN_ENV, ONLY : INT16, INT64, FILE_STORAGE_SIZE
+      USE ISO_FORTRAN_ENV, ONLY : INT16, INT64, FILE_STORAGE_SIZE, IOSTAT_END
       USE PARKIND_WAVE, ONLY : JWIM, JWRB, JWRU
 
       USE YOWCOUP  , ONLY : KCOUSTEP
@@ -215,7 +215,7 @@ PROGRAM CREATE_BATHY_ETOPO1
       INTEGER(KIND=JWIM) :: INVRES
 !     NJOBS distinct GRIB messages to encode per frequency, job IJOB being
 !     direction IJOBANG(IJOB) for propagation scheme IJOBIP(IJOB)
-      INTEGER(KIND=JWIM) :: IJOB, NJOBS
+      INTEGER(KIND=JWIM) :: IJOB, NJOBS, IBASE
       INTEGER(KIND=JWIM), ALLOCATABLE, DIMENSION(:) :: IJOBANG, IJOBIP
       INTEGER(KIND=INT64) :: ITIMER_START, ITIMER_PHASE, ITIMER_RATE
       INTEGER(KIND=INT64) :: ITIMER_OBSTRUCTION
@@ -276,6 +276,7 @@ PROGRAM CREATE_BATHY_ETOPO1
       LOGICAL :: LLGRIBIN !! funtionality not yet fully coded
       LOGICAL :: LLOBSTROUT, LLGRIBOUT
       LOGICAL :: LLOBSTRON
+      LOGICAL :: LGENERATE_SUBGRID(0:NPROPAGS), LFILE_EXISTS
       LOGICAL, ALLOCATABLE, DIMENSION(:,:) :: LLEXCLTHRSHOLD
       LOGICAL, ALLOCATABLE, DIMENSION(:,:) :: LLSM
 
@@ -330,6 +331,13 @@ PROGRAM CREATE_BATHY_ETOPO1
       READ(5,*) ALONL, ALONR, ALATB, ALATT
       READ(5,*) CLINE
       READ(5,*) LORIGINAL 
+
+      LGENERATE_SUBGRID = READ_LGENERATE_SUBGRID(KUNIT=5)
+      IF (LLOBSTROUT .AND. .NOT. LLGRIBOUT .AND. .NOT. ALL(LGENERATE_SUBGRID)) THEN
+        WRITE(IU06,*) 'ERROR: Selecting subgrid schemes requires GRIB obstruction output'
+        CALL ABORT1
+      ENDIF
+      WRITE(IU06,*) 'Generate subgrid schemes 0, 1, 2: ', LGENERATE_SUBGRID
 
 !     CHECK IF FILE grid_description IS PRESENT
 !     IF IT IS THERE IT WILL SUPERSEDE THE OTHER INPUT
@@ -492,7 +500,20 @@ PROGRAM CREATE_BATHY_ETOPO1
 !       FOR SPECTRA
         CALL PRESET_WGRIB_TEMPLATE("S",NGRIB_HANDLE_WAM_S,NGRIBV=2,LLCREATE=.true.,NBITSPERVALUE=12)
         
-        DO IP = 0, NPROPAGS 
+        DO IP = 0, NPROPAGS
+          WRITE(C1,'(I1)') IP
+          FILENAME='wam_grib_subgrid_'//C1
+          IF (.NOT. LGENERATE_SUBGRID(IP)) THEN
+            INQUIRE(FILE=FILENAME,EXIST=LFILE_EXISTS)
+            IF (LFILE_EXISTS) THEN
+              WRITE(IU06,*) 'ERROR: Unselected subgrid output already exists: ', TRIM(FILENAME)
+              WRITE(IU06,*) 'Remove it or use a clean output directory'
+              CALL ABORT1
+            ENDIF
+          ENDIF
+        ENDDO
+        DO IP = 0, NPROPAGS
+          IF (.NOT. LGENERATE_SUBGRID(IP)) CYCLE
           WRITE(C1,'(I1)') IP
           FILENAME='wam_grib_subgrid_'//C1
           CALL IGRIB_OPEN_FILE(IU08(IP),FILENAME,'w')
@@ -1355,6 +1376,7 @@ IF ( LLOBSTROUT ) THEN
 !       IS=2 is for the northwest-southeast advection
 
         CALL REPORT_TIMING('Obstruction east-west', ITIMER_OBSTRUCTION)
+        IF (LGENERATE_SUBGRID(1) .OR. LLPRINT) THEN
         WRITE(IU06,*) 'CREATE NORTH-WEST-SOUTH-EAST OBSTRUCTIONS '
 
 !       Compute both component scans at each sea point before averaging.
@@ -1926,6 +1948,7 @@ IF ( LLOBSTROUT ) THEN
         ENDDO
 !$OMP END PARALLEL DO
 
+        ENDIF
 
 !       GRID CORNER POINT OBSTRUCTIONS (for IPROPAGS = 2)
 !       ------------------------------
@@ -1935,6 +1958,7 @@ IF ( LLOBSTROUT ) THEN
 !       IS=4 is for the northwest-southeast advection
 
         CALL REPORT_TIMING('Obstruction southwest-northeast', ITIMER_OBSTRUCTION)
+        IF (LGENERATE_SUBGRID(2) .OR. LLPRINT) THEN
         WRITE(IU06,*) 'CREATE GRID CORNER OBSTRUCTIONS '
 
 !       Compute both component scans at each sea point before averaging.
@@ -2236,6 +2260,7 @@ IF ( LLOBSTROUT ) THEN
         ENDDO
 !$OMP END PARALLEL DO
 
+        ENDIF
         CALL REPORT_TIMING('Obstruction corners', ITIMER_OBSTRUCTION)
         ENDIF ! end if xdella too small, do not compute obstructions
 
@@ -2454,10 +2479,12 @@ IF ( LLOBSTROUT ) THEN
 !         Encode each distinct message once, possibly concurrently, then
 !         write all messages serially in the original order.
           NJOBS = 0
+          IBASE = MINLOC(MERGE(1, 0, LGENERATE_SUBGRID), DIM=1, MASK=LGENERATE_SUBGRID) - 1
           DO IP = 0, NPROPAGS
+            IF (.NOT. LGENERATE_SUBGRID(IP)) CYCLE
             DO IANG = 1, NANG
-              IF (IP == 0 .OR. KTOIS(IANG,IP) /= KTOIS(IANG,0) .OR. &
-     &            KTOOBSTRUCT(IANG,IP) /= KTOOBSTRUCT(IANG,0)) THEN
+              IF (IP == IBASE .OR. KTOIS(IANG,IP) /= KTOIS(IANG,IBASE) .OR. &
+     &            KTOOBSTRUCT(IANG,IP) /= KTOOBSTRUCT(IANG,IBASE)) THEN
                 NJOBS = NJOBS + 1
                 IJOBANG(NJOBS) = IANG
                 IJOBIP(NJOBS) = IP
@@ -2476,12 +2503,13 @@ IF ( LLOBSTROUT ) THEN
           CALL REPORT_TIMING('Obstruction output encoding', ITIMER_OBSTRUCTION)
 
           DO IP = 0, NPROPAGS
+            IF (.NOT. LGENERATE_SUBGRID(IP)) CYCLE
             DO IANG = 1, NANG
-              IF (IP == 0 .OR. KTOIS(IANG,IP) /= KTOIS(IANG,0) .OR. &
-     &            KTOOBSTRUCT(IANG,IP) /= KTOOBSTRUCT(IANG,0)) THEN
+              IF (IP == IBASE .OR. KTOIS(IANG,IP) /= KTOIS(IANG,IBASE) .OR. &
+     &            KTOOBSTRUCT(IANG,IP) /= KTOOBSTRUCT(IANG,IBASE)) THEN
                 CALL IGRIB_WRITE_BYTES(IU08(IP),YGRIB_MESSAGES(IANG,IP)%WORDS,YGRIB_MESSAGES(IANG,IP)%BYTES)
               ELSE
-                CALL IGRIB_WRITE_BYTES(IU08(IP),YGRIB_MESSAGES(IANG,0)%WORDS,YGRIB_MESSAGES(IANG,0)%BYTES)
+                CALL IGRIB_WRITE_BYTES(IU08(IP),YGRIB_MESSAGES(IANG,IBASE)%WORDS,YGRIB_MESSAGES(IANG,IBASE)%BYTES)
               ENDIF
             ENDDO
           ENDDO
@@ -2545,7 +2573,7 @@ IF ( LLOBSTROUT ) THEN
 
       IF ( LLGRIBOUT ) THEN
         DO IP = 0, NPROPAGS 
-          CALL IGRIB_CLOSE_FILE(IU08(IP))
+          IF (LGENERATE_SUBGRID(IP)) CALL IGRIB_CLOSE_FILE(IU08(IP))
         ENDDO
       ENDIF
 
@@ -2558,6 +2586,60 @@ ENDIF  !!! LLOBSTROUT
 CALL REPORT_TIMING('Total', ITIMER_START)
 
 CONTAINS
+
+      FUNCTION READ_LGENERATE_SUBGRID(KUNIT) RESULT(LDGENERATE_SUBGRID)
+        INTEGER, INTENT(IN) :: KUNIT
+        LOGICAL :: LDGENERATE_SUBGRID(0:NPROPAGS)
+        INTEGER :: ISUBGRID_STATUS, ISUBGRID_POS, ISUBGRID_START, ISUBGRID_SCHEME
+        CHARACTER(LEN=144) :: CSUBGRID_TOKEN, CSUBGRID_SELECTION
+
+        LDGENERATE_SUBGRID = .TRUE.
+        DO
+          READ(KUNIT,'(A)',IOSTAT=ISUBGRID_STATUS) CSUBGRID_TOKEN
+          IF (ISUBGRID_STATUS /= 0) EXIT
+          IF (LEN_TRIM(CSUBGRID_TOKEN) > 0) EXIT
+        ENDDO
+        IF (ISUBGRID_STATUS == IOSTAT_END) RETURN
+        IF (ISUBGRID_STATUS /= 0) THEN
+          WRITE(IU06,*) 'ERROR: Could not read subgrid selection header'
+          CALL ABORT1
+        ENDIF
+        READ(KUNIT,'(A)',IOSTAT=ISUBGRID_STATUS) CSUBGRID_SELECTION
+        IF (ISUBGRID_STATUS /= 0) THEN
+          WRITE(IU06,*) 'ERROR: Could not read subgrid selection'
+          CALL ABORT1
+        ENDIF
+        CSUBGRID_SELECTION=ADJUSTL(CSUBGRID_SELECTION)
+        LDGENERATE_SUBGRID=.FALSE.
+        ISUBGRID_START=1
+        DO ISUBGRID_POS=1,LEN_TRIM(CSUBGRID_SELECTION)+1
+          IF (ISUBGRID_POS <= LEN_TRIM(CSUBGRID_SELECTION)) THEN
+            IF (CSUBGRID_SELECTION(ISUBGRID_POS:ISUBGRID_POS) /= ',') CYCLE
+          ENDIF
+          IF (ISUBGRID_POS <= ISUBGRID_START) THEN
+            WRITE(IU06,*) 'ERROR: Use a comma-separated list of schemes 0, 1 and 2'
+            CALL ABORT1
+          ENDIF
+          CSUBGRID_TOKEN=TRIM(ADJUSTL(CSUBGRID_SELECTION(ISUBGRID_START:ISUBGRID_POS-1)))
+          SELECT CASE (TRIM(CSUBGRID_TOKEN))
+          CASE ('0')
+            ISUBGRID_SCHEME=0
+          CASE ('1')
+            ISUBGRID_SCHEME=1
+          CASE ('2')
+            ISUBGRID_SCHEME=2
+          CASE DEFAULT
+            WRITE(IU06,*) 'ERROR: Invalid subgrid scheme: ', TRIM(CSUBGRID_TOKEN)
+            CALL ABORT1
+          END SELECT
+          IF (LDGENERATE_SUBGRID(ISUBGRID_SCHEME)) THEN
+            WRITE(IU06,*) 'ERROR: Duplicate subgrid scheme: ', ISUBGRID_SCHEME
+            CALL ABORT1
+          ENDIF
+          LDGENERATE_SUBGRID(ISUBGRID_SCHEME)=.TRUE.
+          ISUBGRID_START=ISUBGRID_POS+1
+        ENDDO
+      END FUNCTION READ_LGENERATE_SUBGRID
 
 !     Return true only if the ETOPO1 window cannot contain blocking points.
 !     Tile maxima cover a superset of the window, so a false result requires

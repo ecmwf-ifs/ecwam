@@ -185,6 +185,22 @@ or with symbolic links to found data in the `ECWAM_DATA_PATH`s.
 The `ETOPO1` environment variable can override the input dataset path. The
 wrapper expects headerless big-endian INT16 input.
 
+For ETOPO1, `ECWAM_IPROPAGS_LIST` selects the propagation schemes whose
+subgrid files are needed, for example `ECWAM_IPROPAGS_LIST=0,2`. It selects the
+subgrid files to prepare; it does not set the model's active `IPROPAGS` value. The
+default is `2`, as used by the standalone model when subgrid is enabled. Set
+`ECWAM_IPROPAGS_LIST=0,1,2` to generate all schemes.
+The current ETOPO1 generator does not generate unselected files; use a clean run
+directory when changing the selection. Existing cached products are reusable
+because selected products are unchanged. Other bathymetry generators ignore the
+selection and retain their existing all-scheme behavior.
+
+When calling the ETOPO1 generator directly, append a comment line and a
+comma-separated scheme list to `input_to_wam_bathymetry`, for example `0,2`.
+Omitting these lines is equivalent to `0,1,2`, as in older versions. Non-GRIB
+obstruction output requires all three schemes. Older generators ignore the
+appended selection and continue to generate all three schemes.
+
 Grid tables are always computed and never cached. THey are placed in the `<run-dir>`
 
 **Bathymetry versions**
@@ -230,6 +246,8 @@ ecwam-run-model --run-dir=<run-dir> --config=<path-to-config.yml>
 ```
 
 With initial conditions, forcings, and grid tables in place we can run the actual wave model.
+When `IPROPAGS` is omitted from the model's `NALINE` namelist, its default is
+2 (previously 0). Set it explicitly to 0 or 1 to use another propagation scheme.
 The advection and physics time step needs to be configured via the configuration file in accordance
 the grid resolution.
 The configuration file offers options to output GRIB output fields at regular time intervals, or

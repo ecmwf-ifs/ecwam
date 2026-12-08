@@ -126,6 +126,37 @@ else
   echo "\n\n\t UNSUPPORTED value for bathymetry: ${wambathy}\n"
   abort 1
 fi
+
+if [[ ${wambathy} == ETOPO1 ]]; then
+  subgrid_selection=${ECWAM_IPROPAGS_LIST-2}
+else
+  subgrid_selection=0,1,2
+  if [[ ${ECWAM_IPROPAGS_LIST+x} ]]; then
+    echo "Subgrid selection is ignored by ${wambathy}; using all schemes"
+  fi
+fi
+if [[ ! ${subgrid_selection} =~ ^[012](,[012])*$ ]]; then
+  echo "ERROR: ECWAM_IPROPAGS_LIST must be a comma-separated selection of 0, 1 and 2"
+  exit 1
+fi
+IFS=, read -r -a selected_schemes <<< "${subgrid_selection}"
+seen_schemes=,
+for ip in "${selected_schemes[@]}"; do
+  if [[ ${seen_schemes} == *",${ip},"* ]]; then
+    echo "ERROR: Duplicate subgrid scheme ${ip} in ECWAM_IPROPAGS_LIST"
+    exit 1
+  fi
+  seen_schemes+="${ip},"
+done
+selected_schemes=()
+for ip in 0 1 2; do
+  if [[ ${seen_schemes} == *",${ip},"* ]]; then
+    selected_schemes+=("$ip")
+  elif [[ -e ${RUN_DIR}/wam_subgrid_${ip} || -L ${RUN_DIR}/wam_subgrid_${ip} ]]; then
+    echo "ERROR: Unselected ${RUN_DIR}/wam_subgrid_${ip} already exists; remove it or use a clean run directory"
+    exit 1
+  fi
+done
 link_bathymetry_input "${REFERENCE_LEVELS}" "${WORK_DIR}/reference_levels" || exit 1
 
 cat > for_md5 <<EOF
@@ -152,20 +183,23 @@ fi
 cat reference_levels >> for_md5
 md5=$(cat for_md5 | md5sum | awk '{print $1}')
 
+function set_bathymetry_filenames() {
+  local precision="$1" ip
+  WAM_TOPO=v${ecwam_bathymetry_version}/bathymetry_${precision}_${wamresol}_nfre${wamnfre}_${wambathy}_${md5}
+  subgrid_files=()
+  for ip in "${selected_schemes[@]}"; do
+    subgrid_files[$ip]=v${ecwam_bathymetry_version}/wam_grib_subgrid_${precision}_${wamresol}_${ip}_${wamnfre}_${wambathy}_${md5}
+  done
+}
+
 # Only double-precision files are cached
-WAM_TOPO=v${ecwam_bathymetry_version}/bathymetry_dp_${wamresol}_nfre${wamnfre}_${wambathy}_${md5}
-
-subgrid_files=()
-for ip in 0 1 2; do
-  subgrid_files+=(v${ecwam_bathymetry_version}/wam_grib_subgrid_dp_${wamresol}_${ip}_${wamnfre}_${wambathy}_${md5})
-done
-
+set_bathymetry_filenames dp
 grid_files_found=true
 if [[ ${regenerate} == true ]]; then
   grid_files_found=false
   echo "\n\n\t Regenerating bathymetry and subgrid files; generated-product caches will not be retrieved\n"
 else
-  for file in ${WAM_TOPO} ${subgrid_files[@]}; do
+  for file in "${WAM_TOPO}" "${subgrid_files[@]}"; do
       ${SCRIPTS_DIR}/ecwam_retrieve.sh data/bathymetry/${file} ${DATA_DIR}/data/bathymetry/${file} || {
         grid_files_found=false
         echo "Could not retrieve data/bathymetry/${file}"
@@ -182,12 +216,7 @@ else
 
   # We update the file names with the current precision to ensure we never accidentally
   # cache single-precision files
-  WAM_TOPO=v${ecwam_bathymetry_version}/bathymetry_${prec}_${wamresol}_nfre${wamnfre}_${wambathy}_${md5}
-
-  subgrid_files=()
-  for ip in 0 1 2; do
-    subgrid_files+=(v${ecwam_bathymetry_version}/wam_grib_subgrid_${prec}_${wamresol}_${ip}_${wamnfre}_${wambathy}_${md5})
-  done
+  set_bathymetry_filenames "${prec}"
 
   if [[ $wambathy = "ETOPO1" ]] ; then
     echo "\n\n\t Getting ETOPO1 data set\n"
@@ -235,6 +264,8 @@ F
 -6 36 30 46
 #DO YOU ALSO WANT THE ORIGINAl BATHYMETRY ON THAT AREA AS A METVIEW FILE WITH GEOPOINTS
 F
+# Comma-separated subgrid schemes for IPROPAGS 0, 1, 2:
+${subgrid_selection}
 EOF
 
   trace_ls $(pwd)
@@ -264,7 +295,7 @@ EOF
   mv wam_topo_${cwamresol} ${DATA_DIR}/data/bathymetry/${WAM_TOPO}
 
   if [[ $llobstrout = T ]] ; then
-    for ip in 0 1 2; do
+    for ip in "${selected_schemes[@]}"; do
       if [[ ! -r wam_grib_subgrid_${ip} ]] ; then
         echo "\n\n\t File wam_grib_subgrid_${ip} does not exist\n\n"
         abort 9
@@ -272,7 +303,7 @@ EOF
        mv wam_grib_subgrid_${ip} ${DATA_DIR}/data/bathymetry/${subgrid_files[$ip]}
     done
   else
-    for ip in 0 1 2
+    for ip in "${selected_schemes[@]}"
     do
       echo "llobstrout was set to false. No need for this file"
       rm -f ${DATA_DIR}/data/bathymetry/${subgrid_files[$ip]}
@@ -286,7 +317,7 @@ cd ${RUN_DIR}
 
 ln -sf ${DATA_DIR}/data/bathymetry/${WAM_TOPO} wam_topo
 echo "\n\t Bathymetry is available in DATA_DIR with symlink in RUN_DIR:\n\n\t   ${RUN_DIR}/wam_topo -> ${DATA_DIR}/data/bathymetry/${WAM_TOPO}"
-for ip in 0 1 2; do
+for ip in "${selected_schemes[@]}"; do
    ln -sf ${DATA_DIR}/data/bathymetry/${subgrid_files[$ip]} wam_subgrid_${ip}
    echo "\n\t wam_grib_subgrid_${ip} is available in DATA_DIR with symlink in RUN_DIR:\n\n\t   ${RUN_DIR}/wam_subgrid_${ip} -> ${DATA_DIR}/data/bathymetry/${subgrid_files[$ip]}"
 done
