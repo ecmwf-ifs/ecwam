@@ -77,6 +77,7 @@
       USE YOWFPBO  , ONLY : IBOUNF
       USE YOWFRED  , ONLY : IFRE1, FR1, XKMSS_CUTOFF 
       USE YOWGRIBHD, ONLY : NGRIB_VERSION, LGRHDIFS, IMDLGRBID_G, IMDLGRBID_M, &
+     &                      NGRIB_TABLES_VERSION,                       &
      &                      LNEWLVTP, LL_GRID_SIMPLE_MATRIX, LLRSTGRIBPARAM
       USE YOWGRIB_HANDLES , ONLY : NGRIB_HANDLE_IFS, NGRIB_HANDLE_IFS2
       USE YOWGRID  , ONLY : NPROMA_WAM
@@ -241,7 +242,7 @@
      &   LLCAPCHNK, LLGCBZ0, LLNORMAGAM,                                &
      &   LWAM_USE_IO_SERV,                                              &
      &   LOUTMDLDCP,                                                    &
-     &   ROAIR, ROWATER, GAM_SURF,                                      &
+     &   ROAIR, ROWATER, GAM_SURF, NGRIB_TABLES_VERSION,                &
      &   IMDLGRBID_G, IMDLGRBID_M
 
 
@@ -505,6 +506,7 @@
 !     ROAIR : DEFAULT VALUES FOR AIR DENSITY (kg m**-3)
 !     ROWATER : DEFAULT VALUES FOR WATER DENSITY (kg m**-3)
 !     GAM_SURF : DEFAUT VALUE FOR WATER SURFACE TENSION (in N/m)
+!     NGRIB_TABLES_VERSION : OVERRIDE GRIB TABLESVERISON (0 FOR LATEST)
 !     IMDLGRBID_G: GLOBAL MODEL IDENTIFICATION FOR GRIB CODING
 !     IMDLGRBID_M: LAW MODEL IDENTIFICATION FOR GRIB CODING
 ! 
