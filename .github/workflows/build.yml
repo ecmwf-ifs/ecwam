@@ -148,33 +148,27 @@ jobs:
 
         printenv
 
-    - name: Cache Dependencies
+    - name: Restore Dependencies Cache
       # There seems to be a problem with cached NVHPC dependencies, leading to SIGILL perhaps due to slightly different architectures
+      # The cache is saved at the end of the job, also if the job failed.
       if: matrix.caching
       id: deps-cache
-      uses: pat-s/always-upload-cache@v2.1.5
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       with:
         path: ${{ env.DEPS_DIR }}
         key: deps-${{ matrix.os }}-${{ matrix.compiler }}-${{ matrix.build_type }}-${{ env.CACHE_SUFFIX }}
 
     # Free up disk space for nvhpc
+    # Only for GitHub-hosted (ephemeral) Ubuntu runners; fixed paths only.
     - name: Free Disk Space (Ubuntu)
-      uses: jlumbroso/free-disk-space@main
       if: contains( matrix.compiler, 'nvhpc' )
       continue-on-error: true
-      with:
-        # this might remove tools that are actually needed,
-        # if set to "true" but frees about 6 GB
-        tool-cache: false
-
-        # all of these default to true, but feel free to set to
-        # "false" if necessary for your workflow
-        android: true
-        dotnet: true
-        haskell: true
-        large-packages: true
-        docker-images: true
-        swap-storage: true
+      run: |
+        sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+        sudo docker image prune --all --force
+        sudo swapoff -a
+        sudo rm -f /mnt/swapfile
+        df -h /
 
     - name: Install NVHPC compiler
       if: contains( matrix.compiler, 'nvhpc' )
@@ -252,3 +246,12 @@ jobs:
 
         echo "+ ecwam --info"
         ecwam --info
+
+    - name: Save Dependencies Cache
+      # Replaces always-upload-cache: also save after a failed build, but
+      # not if cancelled; reuse the key computed before CACHE_SUFFIX changed.
+      if: ${{ !cancelled() && matrix.caching && steps.deps-cache.outputs.cache-hit != 'true' }}
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: ${{ env.DEPS_DIR }}
+        key: ${{ steps.deps-cache.outputs.cache-primary-key }}
