@@ -29,8 +29,6 @@ begofrn=$(read_config begin               --format="%Y%m%d%H%M%S")
 endofrn=$(read_config end                 --format="%Y%m%d%H%M%S")
 begoffo=$(read_config forcing.at[1].begin --format="%Y%m%d%H%M%S" --default=${endofrn} )
 
-find_preproc_files
-
 lgribin=$(read_config lgribin --default=F)
 lgribout=$(read_config lgribout --default=F)
 # Note that lnocdin=T is only meaningful for grib restart (lgribin=T) (rather than pure binary)
@@ -194,7 +192,13 @@ echo "**************************************************************************
 # General grid information and model constants
 ##############################################
 
-for preproc_file in wam_grid_tables wam_subgrid_0 wam_subgrid_1 wam_subgrid_2; do
+preproc_files=(wam_grid_tables)
+use_subgrid=$(parse_logical "${lsubgrid}" lsubgrid) || exit 1
+if [[ ${use_subgrid} == true ]]; then
+  preproc_files+=(wam_subgrid_2)
+fi
+find_preproc_files "${preproc_files[@]}"
+for preproc_file in "${preproc_files[@]}"; do
   if [[ -r ${RUN_DIR}/${preproc_file} ]] ; then
     ln -s  ${RUN_DIR}/${preproc_file} ${preproc_file}
   else

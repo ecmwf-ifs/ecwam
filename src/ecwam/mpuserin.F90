@@ -612,7 +612,7 @@
       IPHYS     = 1
       ISNONLIN  = 0 
       IDAMPING  = 1 
-      IPROPAGS  = 0 
+      IPROPAGS  = 2
       IREFRA    = 0 
       ITEST     = 0 
       ITESTB    = 0 

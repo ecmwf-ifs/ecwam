@@ -38,6 +38,15 @@ function read_config() {
   ${ECWAM_PYTHON_INTERP} ${SCRIPTS_DIR}/ecwam_read_config.py ${RUN_DIR}/config.yml "$@"
 }
 
+function parse_logical() {
+  local value="$1" name="${2:-logical}"
+  case "${value^^}" in
+    T|TRUE|.T.|.TRUE.) builtin echo true ;;
+    F|FALSE|.F.|.FALSE.) builtin echo false ;;
+    *) echo "ERROR: Invalid ${name} value: ${value}" >&2; return 1 ;;
+  esac
+}
+
 function workdir() {
   cd ${RUN_DIR}
   WORK_DIR=${RUN_DIR}/workdir_${1}_$(date "+%Y.%m.%d-%H.%M.%S")
@@ -66,7 +75,7 @@ function abs_path {
 function find_preproc_files() {
   SEARCH_LOCATION=${ECWAM_PREPROC_RUN_DIR:-${RUN_DIR}}
   found=true
-  files=(wam_grid_tables wam_subgrid_0 wam_subgrid_1 wam_subgrid_2)
+  local -a files=("$@")
   for file in "${files[@]}"; do
     if [[ ! ( -r ${SEARCH_LOCATION}/${file} ) ]] ; then
       found=false
