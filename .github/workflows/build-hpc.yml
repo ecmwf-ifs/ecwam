@@ -46,7 +46,6 @@ jobs:
           - ac-cpu intel sp
           - ac-cpu intel dp no-cache
           - ac-cpu gnu sp
-          - lumi-g rocm-afar omp-offload sp
 
         include:
           - name: ac-gpu nvhpc sp
@@ -117,25 +116,26 @@ jobs:
               ECWAM_DATA_DIR: $TMPDIR/ecwam-no-cache-data
             build_options: --with-fckit
 
-          - name: lumi-g rocm-afar omp-offload sp
-            site: lumi
-            troika_user_secret: LUMI_CI_SSH_USER
-            account_secret: LUMI_CI_PROJECT
-            sbatch_options: |
-              #SBATCH --time=00:30:00
-              #SBATCH --nodes=1
-              #SBATCH --ntasks-per-node=4
-              #SBATCH --cpus-per-task=7
-              #SBATCH --gpus-per-task=1
-              #SBATCH --partition=dev-g
-              #SBATCH --account={0}
-            output_dir: /scratch/{0}/github-actions/ecwam/lumi-g/${{ github.run_id }}/${{ github.run_attempt }}
-            workdir: /scratch/{0}/github-actions/ecwam/lumi-g/${{ github.run_id }}/${{ github.run_attempt }}
-            arch: eurohpc/lumi/rocm-afar/23.2
-            modules: ~
-            env_vars:
-              ECWAM_CACHE_PATH_DEFAULT: /scratch/project_465000527/nawabahm/cache/ecwam
-            build_options: --with-fckit --with-omp-offload --with-static-linking --with-loki --loki-mode=sccs-hoist --with-single-precision --cmake="ENABLE_AEC=OFF" --with-hipfort
+	  # TODO: New runners are required to re-enable LUMI testing
+          # - name: lumi-g rocm-afar omp-offload sp
+          #   site: lumi
+          #   troika_user_secret: LUMI_CI_SSH_USER
+          #   account_secret: LUMI_CI_PROJECT
+          #   sbatch_options: |
+          #     #SBATCH --time=00:30:00
+          #     #SBATCH --nodes=1
+          #     #SBATCH --ntasks-per-node=4
+          #     #SBATCH --cpus-per-task=7
+          #     #SBATCH --gpus-per-task=1
+          #     #SBATCH --partition=dev-g
+          #     #SBATCH --account={0}
+          #   output_dir: /scratch/{0}/github-actions/ecwam/lumi-g/${{ github.run_id }}/${{ github.run_attempt }}
+          #   workdir: /scratch/{0}/github-actions/ecwam/lumi-g/${{ github.run_id }}/${{ github.run_attempt }}
+          #   arch: eurohpc/lumi/rocm-afar/23.2
+          #   modules: ~
+          #   env_vars:
+          #     ECWAM_CACHE_PATH_DEFAULT: /scratch/project_465000527/nawabahm/cache/ecwam
+          #   build_options: --with-fckit --with-omp-offload --with-static-linking --with-loki --loki-mode=sccs-hoist --with-single-precision --cmake="ENABLE_AEC=OFF" --with-hipfort
 
     steps:
       - uses: ecmwf/reusable-workflows/ci-hpc-generic@v2
