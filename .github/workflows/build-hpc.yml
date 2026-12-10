@@ -27,6 +27,16 @@ jobs:
     name: ci-hpc
     needs: ci-approval
 
+    runs-on: hpc
+    container:
+        image: ${{ secrets.HPC_ATOS_CI_IMAGE }}
+        credentials:
+          username: ${{ secrets.ECCR_PULL_ATOS_CI01_NAME }}
+          password: ${{ secrets.ECCR_PULL_ATOS_CI01_TOKEN }}
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+
     strategy:
       fail-fast: false    # false: try to complete all jobs
 
@@ -83,14 +93,11 @@ jobs:
             env_vars: {}
             build_options: --with-fckit --with-single-precision
 
-    runs-on: [self-hosted, linux, hpc]
-    env:
-      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: ecmwf/reusable-workflows/ci-hpc-generic@v2
         with:
           site: ${{ matrix.site }}
-          troika_user: ${{ secrets.HPC_CI_SSH_USER }}
+          troika_user: ${{ vars.HPC_ATOS_CI_USER }}
           sbatch_options: ${{ matrix.sbatch_options }}
           template_data: |
             env_vars: ${{ toJSON(matrix.env_vars) }}
