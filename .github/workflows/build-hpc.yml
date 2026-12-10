@@ -27,6 +27,16 @@ jobs:
     name: ci-hpc
     needs: ci-approval
 
+    runs-on: hpc
+    container:
+        image: ${{ secrets.HPC_ATOS_CI_IMAGE }}
+        credentials:
+          username: ${{ secrets.ECCR_PULL_ATOS_CI01_NAME }}
+          password: ${{ secrets.ECCR_PULL_ATOS_CI01_TOKEN }}
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+
     strategy:
       fail-fast: false    # false: try to complete all jobs
 
@@ -41,7 +51,7 @@ jobs:
         include:
           - name: ac-gpu nvhpc sp
             site: ac-batch
-            troika_user_secret: HPC_CI_SSH_USER
+            troika_user_secret: vars.HPC_ATOS_CI_USER
             sbatch_options: |
               #SBATCH --time=00:20:00
               #SBATCH --nodes=1
@@ -58,7 +68,7 @@ jobs:
 
           - name: ac-cpu intel sp
             site: ac-batch
-            troika_user_secret: HPC_CI_SSH_USER
+            troika_user_secret: vars.HPC_ATOS_CI_USER
             sbatch_options: |
               #SBATCH --time=00:20:00
               #SBATCH --nodes=1
@@ -74,7 +84,7 @@ jobs:
 
           - name: ac-cpu gnu sp
             site: ac-batch
-            troika_user_secret: HPC_CI_SSH_USER
+            troika_user_secret: vars.HPC_ATOS_CI_USER
             sbatch_options: |
               #SBATCH --time=00:20:00
               #SBATCH --nodes=1
@@ -91,7 +101,7 @@ jobs:
           # Exercise the normal tests with regenerated bathymetry instead of cached or downloaded products.
           - name: ac-cpu intel dp no-cache
             site: ac-batch
-            troika_user_secret: HPC_CI_SSH_USER
+            troika_user_secret: vars.HPC_ATOS_CI_USER
             sbatch_options: |
               #SBATCH --time=02:00:00
               #SBATCH --nodes=1
@@ -127,11 +137,8 @@ jobs:
               ECWAM_CACHE_PATH_DEFAULT: /scratch/project_465000527/nawabahm/cache/ecwam
             build_options: --with-fckit --with-omp-offload --with-static-linking --with-loki --loki-mode=sccs-hoist --with-single-precision --cmake="ENABLE_AEC=OFF" --with-hipfort
 
-    runs-on: [self-hosted, linux, hpc]
-    env:
-      GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: ecmwf-actions/reusable-workflows/ci-hpc-generic@v2
+      - uses: ecmwf/reusable-workflows/ci-hpc-generic@v2
         with:
           site: ${{ matrix.site }}
           troika_user: ${{ secrets[matrix.troika_user_secret] }}
