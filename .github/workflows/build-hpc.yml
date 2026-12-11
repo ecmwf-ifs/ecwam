@@ -27,6 +27,13 @@ jobs:
     name: ci-hpc
     needs: ci-approval
 
+    runs-on: hpc
+    container:
+        image: ${{ secrets.HPC_ATOS_CI_IMAGE }}
+        credentials:
+          username: ${{ secrets.ECCR_PULL_ATOS_CI01_NAME }}
+          password: ${{ secrets.ECCR_PULL_ATOS_CI01_TOKEN }}
+
     strategy:
       fail-fast: false    # false: try to complete all jobs
 
@@ -36,12 +43,11 @@ jobs:
           - ac-cpu intel sp
           - ac-cpu intel dp no-cache
           - ac-cpu gnu sp
-          - lumi-g rocm-afar omp-offload sp
 
         include:
           - name: ac-gpu nvhpc sp
             site: ac-batch
-            troika_user_secret: HPC_CI_SSH_USER
+            troika_user_secret: vars.HPC_ATOS_CI_USER
             sbatch_options: |
               #SBATCH --time=00:20:00
               #SBATCH --nodes=1
@@ -58,7 +64,7 @@ jobs:
 
           - name: ac-cpu intel sp
             site: ac-batch
-            troika_user_secret: HPC_CI_SSH_USER
+            troika_user_secret: vars.HPC_ATOS_CI_USER
             sbatch_options: |
               #SBATCH --time=00:20:00
               #SBATCH --nodes=1
@@ -74,7 +80,7 @@ jobs:
 
           - name: ac-cpu gnu sp
             site: ac-batch
-            troika_user_secret: HPC_CI_SSH_USER
+            troika_user_secret: vars.HPC_ATOS_CI_USER
             sbatch_options: |
               #SBATCH --time=00:20:00
               #SBATCH --nodes=1
@@ -91,7 +97,7 @@ jobs:
           # Exercise the normal tests with regenerated bathymetry instead of cached or downloaded products.
           - name: ac-cpu intel dp no-cache
             site: ac-batch
-            troika_user_secret: HPC_CI_SSH_USER
+            troika_user_secret: vars.HPC_ATOS_CI_USER
             sbatch_options: |
               #SBATCH --time=02:00:00
               #SBATCH --nodes=1
@@ -107,31 +113,29 @@ jobs:
               ECWAM_DATA_DIR: $TMPDIR/ecwam-no-cache-data
             build_options: --with-fckit
 
-          - name: lumi-g rocm-afar omp-offload sp
-            site: lumi
-            troika_user_secret: LUMI_CI_SSH_USER
-            account_secret: LUMI_CI_PROJECT
-            sbatch_options: |
-              #SBATCH --time=00:30:00
-              #SBATCH --nodes=1
-              #SBATCH --ntasks-per-node=4
-              #SBATCH --cpus-per-task=7
-              #SBATCH --gpus-per-task=1
-              #SBATCH --partition=dev-g
-              #SBATCH --account={0}
-            output_dir: /scratch/{0}/github-actions/ecwam/lumi-g/${{ github.run_id }}/${{ github.run_attempt }}
-            workdir: /scratch/{0}/github-actions/ecwam/lumi-g/${{ github.run_id }}/${{ github.run_attempt }}
-            arch: eurohpc/lumi/rocm-afar/23.2
-            modules: ~
-            env_vars:
-              ECWAM_CACHE_PATH_DEFAULT: /scratch/project_465000527/nawabahm/cache/ecwam
-            build_options: --with-fckit --with-omp-offload --with-static-linking --with-loki --loki-mode=sccs-hoist --with-single-precision --cmake="ENABLE_AEC=OFF" --with-hipfort
+	  # TODO: New runners are required to re-enable LUMI testing
+          # - name: lumi-g rocm-afar omp-offload sp
+          #   site: lumi
+          #   troika_user_secret: LUMI_CI_SSH_USER
+          #   account_secret: LUMI_CI_PROJECT
+          #   sbatch_options: |
+          #     #SBATCH --time=00:30:00
+          #     #SBATCH --nodes=1
+          #     #SBATCH --ntasks-per-node=4
+          #     #SBATCH --cpus-per-task=7
+          #     #SBATCH --gpus-per-task=1
+          #     #SBATCH --partition=dev-g
+          #     #SBATCH --account={0}
+          #   output_dir: /scratch/{0}/github-actions/ecwam/lumi-g/${{ github.run_id }}/${{ github.run_attempt }}
+          #   workdir: /scratch/{0}/github-actions/ecwam/lumi-g/${{ github.run_id }}/${{ github.run_attempt }}
+          #   arch: eurohpc/lumi/rocm-afar/23.2
+          #   modules: ~
+          #   env_vars:
+          #     ECWAM_CACHE_PATH_DEFAULT: /scratch/project_465000527/nawabahm/cache/ecwam
+          #   build_options: --with-fckit --with-omp-offload --with-static-linking --with-loki --loki-mode=sccs-hoist --with-single-precision --cmake="ENABLE_AEC=OFF" --with-hipfort
 
-    runs-on: [self-hosted, linux, hpc]
-    env:
-      GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: ecmwf-actions/reusable-workflows/ci-hpc-generic@v2
+      - uses: ecmwf/reusable-workflows/ci-hpc-generic@v2
         with:
           site: ${{ matrix.site }}
           troika_user: ${{ secrets[matrix.troika_user_secret] }}
