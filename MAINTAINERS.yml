@@ -5,3 +5,8 @@ maintainers:
 
 lead_developers:
   - jkousal32
+
+checks:
+  assign-reviewers:
+    exclude-author: true
+    exclude-existing: true
