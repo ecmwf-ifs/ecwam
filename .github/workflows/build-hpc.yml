@@ -1,17 +1,16 @@
 name: build-hpc
 
+permissions:
+  contents: read
+
 # Controls when the action will run
 on:
-
-  # Trigger the workflow on all pull requests
-  pull_request: ~
 
   # Allow workflow to be dispatched on demand
   workflow_dispatch: ~
 
   # Trigger after public PR approved for CI
-  pull_request_target:
-    types: [labeled]
+  pull_request_target: ~
 
 env:
   ECWAM_TOOLS: ${{ github.workspace }}/.github/tools
@@ -19,9 +18,21 @@ env:
   CACHE_SUFFIX: v1         # Increase to force new cache to be created
 
 jobs:
+  ci-approval:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: ecmwf/ci-infrastructure/actions/require-ci-approval@main
+
   ci-hpc:
     name: ci-hpc
-    if: ${{ !github.event.pull_request.head.repo.fork && github.event.action != 'labeled' || github.event.label.name == 'approved-for-ci' }}
+    needs: ci-approval
+
+    runs-on: hpc
+    container:
+        image: ${{ secrets.HPC_ATOS_CI_IMAGE }}
+        credentials:
+          username: ${{ secrets.ECCR_PULL_ATOS_CI01_NAME }}
+          password: ${{ secrets.ECCR_PULL_ATOS_CI01_TOKEN }}
 
     strategy:
       fail-fast: false    # false: try to complete all jobs
@@ -79,14 +90,11 @@ jobs:
             env_vars: {}
             build_options: --with-fckit --with-single-precision
 
-    runs-on: [self-hosted, linux, hpc]
-    env:
-      GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: ecmwf-actions/reusable-workflows/ci-hpc-generic@v2
+      - uses: ecmwf/reusable-workflows/ci-hpc-generic@v2
         with:
           site: ${{ matrix.site }}
-          troika_user: ${{ secrets.HPC_CI_SSH_USER }}
+          troika_user: ${{ vars.HPC_ATOS_CI_USER }}
           sbatch_options: ${{ matrix.sbatch_options }}
           template_data: |
             env_vars: ${{ toJSON(matrix.env_vars) }}
