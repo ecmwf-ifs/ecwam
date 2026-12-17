@@ -109,7 +109,7 @@ jobs:
               ECWAM_DATA_DIR: $TMPDIR/ecwam-no-cache-data
             build_options: --with-fckit
 
-	  # TODO: New runners are required to re-enable LUMI testing
+          # TODO: New runners are required to re-enable LUMI testing
           # - name: lumi-g rocm-afar omp-offload sp
           #   site: lumi
           #   account_secret: LUMI_CI_PROJECT
