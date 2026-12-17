@@ -29,10 +29,10 @@ jobs:
 
     runs-on: hpc
     container:
-        image: ${{ secrets.HPC_ATOS_CI_IMAGE }}
+        image: ${{ vars.HPC_ATOS_IMAGE_PATH }}
         credentials:
-          username: ${{ secrets.ECCR_PULL_ATOS_CI01_NAME }}
-          password: ${{ secrets.ECCR_PULL_ATOS_CI01_TOKEN }}
+          username: ${{ secrets.IMAGE_PULL_ATOS_ACC1_NAME }}
+          password: ${{ secrets.IMAGE_PULL_ATOS_ACC1_TOKEN }}
 
     strategy:
       fail-fast: false    # false: try to complete all jobs
@@ -47,7 +47,6 @@ jobs:
         include:
           - name: ac-gpu nvhpc sp
             site: ac-batch
-            troika_user_secret: vars.HPC_ATOS_CI_USER
             sbatch_options: |
               #SBATCH --time=00:20:00
               #SBATCH --nodes=1
@@ -64,7 +63,6 @@ jobs:
 
           - name: ac-cpu intel sp
             site: ac-batch
-            troika_user_secret: vars.HPC_ATOS_CI_USER
             sbatch_options: |
               #SBATCH --time=00:20:00
               #SBATCH --nodes=1
@@ -80,7 +78,6 @@ jobs:
 
           - name: ac-cpu gnu sp
             site: ac-batch
-            troika_user_secret: vars.HPC_ATOS_CI_USER
             sbatch_options: |
               #SBATCH --time=00:20:00
               #SBATCH --nodes=1
@@ -97,7 +94,6 @@ jobs:
           # Exercise the normal tests with regenerated bathymetry instead of cached or downloaded products.
           - name: ac-cpu intel dp no-cache
             site: ac-batch
-            troika_user_secret: vars.HPC_ATOS_CI_USER
             sbatch_options: |
               #SBATCH --time=02:00:00
               #SBATCH --nodes=1
@@ -116,7 +112,6 @@ jobs:
 	  # TODO: New runners are required to re-enable LUMI testing
           # - name: lumi-g rocm-afar omp-offload sp
           #   site: lumi
-          #   troika_user_secret: LUMI_CI_SSH_USER
           #   account_secret: LUMI_CI_PROJECT
           #   sbatch_options: |
           #     #SBATCH --time=00:30:00
@@ -138,7 +133,7 @@ jobs:
       - uses: ecmwf/reusable-workflows/ci-hpc-generic@v2
         with:
           site: ${{ matrix.site }}
-          troika_user: ${{ secrets[matrix.troika_user_secret] }}
+          troika_user: ${{ vars.HPC_ATOS_CI_USER }}
           sbatch_options: ${{ format(matrix.sbatch_options, secrets[matrix.account_secret]) }}
           output_dir: ${{ format(matrix.output_dir, secrets[matrix.account_secret]) || '' }}
           workdir: ${{ format(matrix.workdir, secrets[matrix.account_secret]) || '' }}
