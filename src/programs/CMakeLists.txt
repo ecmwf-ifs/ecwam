@@ -32,6 +32,10 @@ foreach( prec sp dp )
       endif()
 
     endforeach()
+
+    if( eccodes_HAVE_ECCODES_THREADS OR eccodes_HAVE_ECCODES_OMP_THREADS )
+      target_compile_definitions( ecwam-create_wam_bathymetry_ETOPO1-${prec} PRIVATE ECWAM_ECCODES_THREADSAFE )
+    endif()
   endif()
 endforeach()
 

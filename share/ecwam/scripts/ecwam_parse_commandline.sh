@@ -62,6 +62,7 @@ fi
   echo "    ECWAM_CACHE_PATH            # Path where downloaded and computed data will be stored."
   echo "    ECWAM_REGENERATE_BATHYMETRY # true/1: regenerate bathymetry products; false/0: normal cache reuse (default)."
   echo "                                # Equivalent to --regenerate in the bathymetry wrapper; --regenerate always enables it."
+  echo "    ECWAM_IPROPAGS_LIST         # Propagation schemes to support; comma-separated list of values 0,1,2 (default: 2 only)."
   echo "    ECWAM_DATA_PATH             # ':'-separated list of search locations for downloaded and computed data."
   echo "                                # Note that \$ECWAM_CACHE_PATH is foremost also a search location, taking precedence."
   echo "    ETOPO1                      # Override the ETOPO1 dataset path. *"
