@@ -101,14 +101,9 @@
       IF (LHOOK) CALL DR_HOOK('PROPDOT',0,ZHOOK_HANDLE)
 
 
-#ifdef OMPGPU
-      !$omp target data map(alloc:DDPHI,DDLAM,DUPHI,DULAM,DVPHI,DVLAM,DCO,OMDD) &
-      !$omp & map(to:BLK2GLO,WAVNUM_EXT,CGROUP_EXT,OMOSNH2KD_EXT,COSPHM1_EXT,DEPTH_EXT, &
-      !$omp & U_EXT,V_EXT,THDC,THDD,SDOT,SINTH,COSTH)
-#else
-      !$acc data create(DDPHI,DDLAM,DUPHI,DULAM,DVPHI,DVLAM,DCO,OMDD) &
-      !$acc & present(COSPHM1_EXT,U_EXT,V_EXT,SINTH,COSTH,THDC,THDD,SDOT)
-#endif
+      !$loki structured-data create(DDPHI,DDLAM,DUPHI,DULAM,DVPHI,DVLAM,DCO,OMDD) &
+      !$loki & present(BLK2GLO,WAVNUM_EXT,CGROUP_EXT,OMOSNH2KD_EXT,COSPHM1_EXT,DEPTH_EXT, &
+      !$loki & U_EXT,V_EXT,THDC,THDD,SDOT,SINTH,COSTH)
 !*    2.2 DEPTH AND CURRENT GRADIENTS.
 !         ----------------------------
 
@@ -122,77 +117,41 @@
 !         ---------------------------------------------
 
         IF (ICASE == 1) THEN
-#ifdef OMPGPU
-          !$omp target teams distribute parallel do
-#else
-          !$acc kernels
-#endif
+          !$loki loop gang vector
           DO IJ = KIJS,KIJL
             DCO(IJ) = COSPHM1_EXT(IJ)
           ENDDO
-#ifdef OMPGPU
-          !$omp end target teams distribute parallel do
-#else
-          !$acc end kernels
-#endif
+          !$loki end loop gang vector
         ELSE
-#ifdef OMPGPU
-          !$omp target teams distribute parallel do
-#else
-          !$acc kernels
-#endif
+          !$loki loop gang vector
           DO IJ = KIJS,KIJL
             DCO(IJ) = 1.0_JWRB
           ENDDO
-#ifdef OMPGPU
-          !$omp end target teams distribute parallel do
-#else
-          !$acc end kernels
-#endif
+          !$loki end loop gang vector
         ENDIF
 
 !*    2.4 DEPTH GRADIENT PART OF SIGMA DOT.
 !         ---------------------------------
 
         IF (IREFRA == 3) THEN
-#ifdef OMPGPU
-          !$omp target teams distribute parallel do
-#else
-          !$acc kernels
-#endif
+          !$loki loop gang vector
           DO IJ = KIJS,KIJL
             OMDD(IJ) = V_EXT(IJ)*DDPHI(IJ) + U_EXT(IJ)*DDLAM(IJ)*DCO(IJ)
           ENDDO
-#ifdef OMPGPU
-          !$omp end target teams distribute parallel do
-#else
-          !$acc end kernels
-#endif
+          !$loki end loop gang vector
         ELSEIF (IREFRA == 2) THEN
-#ifdef OMPGPU
-          !$omp target teams distribute parallel do
-#else
-          !$acc kernels
-#endif
+          !$loki loop gang vector
           DO IJ = KIJS,KIJL
             OMDD(IJ) = 0.0_JWRB
           ENDDO
-#ifdef OMPGPU
-          !$omp end target teams distribute parallel do
-#else
-          !$acc end kernels
-#endif
+          !$loki end loop gang vector
         ENDIF
 
 
 !*    2.5. LOOP OVER DIRECTIONS.
 !          ---------------------
 
-#ifdef OMPGPU
-        !$omp target teams distribute parallel do collapse(2) private(SD,CD,SS,SC,CC)
-#else
-        !$acc parallel loop gang vector collapse(2) private(SD,CD,SS,SC,CC)
-#endif
+        !$loki loop gang vector collapse(2) private(SD,CD,SS,SC,CC)
         DO K=1,NANG
           DO IJ = KIJS,KIJL
             SD = SINTH(K)
@@ -219,21 +178,13 @@
             ENDIF
           ENDDO
         ENDDO
-#ifdef OMPGPU
-        !$omp end target teams distribute parallel do
-#else
-        !$acc end parallel loop
-#endif
+        !$loki end loop gang vector
 
 !*    2.5.3 SIGMA DOT FROM CURRENT GRADIENT, LOOP OVER FREQUENCIES.
 !           -------------------------------------------------------
 
         IF (IREFRA == 2 .OR. IREFRA == 3) THEN
-#ifdef OMPGPU
-          !$omp target teams distribute parallel do collapse(3) private(SD,CD,SS,SC,CC,SDOTK)
-#else
-          !$acc parallel loop gang vector collapse(3) private(SD,CD,SS,SC,CC,SDOTK)
-#endif
+          !$loki loop gang vector collapse(3) private(SD,CD,SS,SC,CC,SDOTK)
           DO K=1,NANG
             DO M=1,NFRE_RED
               DO IJ=KIJS,KIJL
@@ -249,18 +200,10 @@
               ENDDO
             ENDDO
           ENDDO
-#ifdef OMPGPU
-          !$omp end target teams distribute parallel do
-#else
-          !$acc end parallel loop
-#endif
+          !$loki end loop gang vector
         ENDIF
 
-#ifdef OMPGPU
-        !$omp end target data
-#else
-        !$acc end data
-#endif
+        !$loki end structured-data
 
       IF (LHOOK) CALL DR_HOOK('PROPDOT',1,ZHOOK_HANDLE)
 

@@ -58,16 +58,10 @@ SUBROUTINE PROENVHALO (NINF, NSUP,                            &
 ! ----------------------------------------------------------------------
 
 IF (LHOOK) CALL DR_HOOK('PROENVHALO',0,ZHOOK_HANDLE)
-!$acc data present(WAVNUM,CGROUP,OMOSNH2KD,DELLAM1,COSPHM1,DEPTH,UCUR,VCUR) &
-!$acc present(BUFFER_EXT)
 
 !!! mapping chuncks to block ONLY for actual grid points !!!!
 #ifdef WAM_GPU
-#ifdef OMPGPU
-!$omp target teams distribute parallel do collapse(3) private(IJB)
-#else
-!$acc parallel loop gang vector collapse(3) private(IJB)
-#endif
+!$loki loop gang vector collapse(3) private(IJB)
 #else
 !$OMP PARALLEL DO SCHEDULE(STATIC) PRIVATE(ICHNK, IJB, M, IJ)
 #endif
@@ -93,11 +87,7 @@ IF (LHOOK) CALL DR_HOOK('PROENVHALO',0,ZHOOK_HANDLE)
         ENDDO
       ENDDO
 #ifdef WAM_GPU
-#ifdef OMPGPU
-!$omp end target teams distribute parallel do
-#else
-!$acc end parallel loop
-#endif
+!$loki end loop gang vector
 #else
 !$OMP END PARALLEL DO
 #endif
@@ -109,12 +99,8 @@ IF (LHOOK) CALL DR_HOOK('PROENVHALO',0,ZHOOK_HANDLE)
       CALL MPEXCHNG(BUFFER_EXT, 3*NFRE_RED+5, 1, 1)
       IF (LHOOK) CALL DR_HOOK('MPI_TIME',1,ZHOOK_HANDLE_MPI)
 
-#ifdef OMPGPU
-      !$omp target map(to:WVPRPT_LAND)
-      !$omp parallel do
-#else
-      !$acc kernels present(WVPRPT_LAND)
-#endif
+      !$loki target present(WVPRPT_LAND)
+      !$loki loop vector
       DO M = 1, NFRE_RED
         BUFFER_EXT(NSUP+1,M) = WVPRPT_LAND%WAVNUM(M)
         BUFFER_EXT(NSUP+1,NFRE_RED+M) = WVPRPT_LAND%CGROUP(M)
@@ -126,13 +112,7 @@ IF (LHOOK) CALL DR_HOOK('PROENVHALO',0,ZHOOK_HANDLE)
       BUFFER_EXT(NSUP+1,3*NFRE_RED+3) = BATHYMAX
       BUFFER_EXT(NSUP+1,3*NFRE_RED+4) = 0.0_JWRB 
       BUFFER_EXT(NSUP+1,3*NFRE_RED+5) = 0.0_JWRB 
-#ifdef OMPGPU
-      !$omp end target
-#else
-      !$acc end kernels
-#endif
-
-!$acc end data
+      !$loki end target
 
 IF (LHOOK) CALL DR_HOOK('PROENVHALO',1,ZHOOK_HANDLE)
 

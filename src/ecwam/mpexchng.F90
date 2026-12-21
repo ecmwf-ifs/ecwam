@@ -115,29 +115,21 @@
       NBUFMAX=MAX(NTOPEMAX,NFROMPEMAX)*NDIM2*NDIM3
       ALLOCATE(ZCOMBUFS(NBUFMAX,NGBTOPE))
       ALLOCATE(ZCOMBUFR(NBUFMAX,NGBFROMPE))
-#ifdef OMPGPU
-!$omp target enter data map(alloc:ZCOMBUFS,ZCOMBUFR)
-#else
-!$acc enter data create(ZCOMBUFS,ZCOMBUFR)
-#endif
+!$loki unstructured-data create(ZCOMBUFS,ZCOMBUFR)
 
 !     PACK SEND BUFFERS FOR NGBTOPE NEIGHBOURING PE's
 !     -------------------------------------------------
       CALL GSTATS(1892,0)
 #ifdef WAM_GPU
-#ifdef OMPGPU
-!$omp target teams distribute parallel do collapse(3) private(IPROC,IJ,KCOUNT) &
-!$omp & map(to:ZCOMBUFS,FLD,NTOPELST,NTOPE,IJTOPE)
-#else
-!$acc parallel loop gang collapse(3) private(IPROC) present(ZCOMBUFS,FLD,NTOPELST,NTOPE,IJTOPE)
-#endif
+!$loki loop parallel collapse(3) private(IPROC,IJ,KCOUNT) &
+!$loki & present(ZCOMBUFS,FLD,NTOPELST,NTOPE,IJTOPE)
       DO INGB=1,NGBTOPE !Total number of PE's to which information will be sent
           DO M = ND3S, ND3E
             DO K = 1, NDIM2
               IPROC=NTOPELST(INGB)  !To which PE to send informations
-#ifndef OMPGPU
+              ! Keep inner vectorisation for OpenACC (ignored by OpenMP offload,
+              ! which intentionally keeps the collapsed outer loop for AMD GPUs)
               !$acc loop vector private(IJ,KCOUNT)
-#endif
               DO IH = 1, NTOPE(IPROC) !How many halo points to be sent
                 IJ=IJTOPE(IH,IPROC) !The index of which points to send
                 KCOUNT = (M - ND3S) * (NDIM2 * NTOPE(IPROC)) + (K - 1) * NTOPE(IPROC) + IH
@@ -146,11 +138,7 @@
           ENDDO
         ENDDO
       ENDDO
-#ifdef OMPGPU
-!$omp end target teams distribute parallel do
-#else
-!$acc end parallel loop
-#endif
+!$loki end loop parallel
 #else
 !$OMP PARALLEL DO SCHEDULE(STATIC) PRIVATE(INGB,IPROC,KCOUNT,M,K,IH,IJ)
        DO INGB=1,NGBTOPE
@@ -182,19 +170,11 @@
         KCOUNT=NDIM3*NDIM2*NFROMPE(IPROC)
 #ifdef WITH_GPU_AWARE_MPI
         ICOMM%MPI_VAL=MPL_COMM_OML(OML_MY_THREAD())
-#ifdef OMPGPU
-!$omp target data use_device_addr(ZCOMBUFR)
-#else
-!$acc host_data use_device(ZCOMBUFR)
-#endif
+!$loki host-data use-device(ZCOMBUFR)
         CALL MPI_IRECV(ZCOMBUFR(1:KCOUNT,INGB),KCOUNT,                 &
      &     ECWAM_MPI_DATATYPE,IPROC-1, KTAG,                           &
      &     ICOMM,IREQUEST_LOCAL, IERROR)
-#ifdef OMPGPU
-!$omp end target data
-#else
-!$acc end host_data
-#endif
+!$loki end host-data
         IREQ(IR) = IREQUEST_LOCAL%MPI_VAL
 #else
         CALL MPL_RECV(ZCOMBUFR(1:KCOUNT,INGB),KSOURCE=IPROC,KTAG=KTAG,  &
@@ -210,26 +190,14 @@
 
 #ifdef WITH_GPU_AWARE_MPI
         ICOMM%MPI_VAL=MPL_COMM_OML(OML_MY_THREAD())
-#ifdef OMPGPU
-!$omp target data use_device_addr(ZCOMBUFS)
-#else
-!$acc host_data use_device(ZCOMBUFS)
-#endif
+!$loki host-data use-device(ZCOMBUFS)
         CALL MPI_ISEND(ZCOMBUFS(1:KCOUNT,INGB),KCOUNT,                 &
      &     ECWAM_MPI_DATATYPE,IPROC-1, KTAG,                           &
      &     ICOMM,IREQUEST_LOCAL, IERROR)
-#ifdef OMPGPU
-!$omp end target data
-#else
-!$acc end host_data
-#endif
+!$loki end host-data
         IREQ(IR) = IREQUEST_LOCAL%MPI_VAL
 #else              
-#ifdef OMPGPU
-!$omp target update from(ZCOMBUFS)
-#else
-!$acc update self(ZCOMBUFS)
-#endif
+!$loki update host(ZCOMBUFS)
         CALL MPL_SEND(ZCOMBUFS(1:KCOUNT,INGB),KDEST=IPROC,KTAG=KTAG,    &
      &     KMP_TYPE=JP_NON_BLOCKING_STANDARD,KREQUEST=IREQ(IR),         &
      &     CDSTRING='MPEXCHNG:')
@@ -240,11 +208,7 @@
 
       CALL MPL_WAIT(KREQUEST=IREQ(1:IR),CDSTRING='MPEXCHNG:')
 #ifndef WITH_GPU_AWARE_MPI
-#ifdef OMPGPU
-!$omp target update to(ZCOMBUFR)
-#else
-!$acc update device(ZCOMBUFR)
-#endif
+!$loki update device(ZCOMBUFR)
 #endif
 
       CALL GSTATS(676,1)
@@ -253,19 +217,15 @@
 
       CALL GSTATS(1893,0)
 #ifdef WAM_GPU
-#ifdef OMPGPU
-      !$omp target teams distribute parallel do collapse(3) private(IPROC,IJ,KCOUNT) &
-      !$omp & map(to:ZCOMBUFR,FLD,NFROMPELST,NFROMPE,NIJSTART)
-#else
-      !$acc parallel loop gang collapse(3) private(IPROC) present(ZCOMBUFR,FLD,NFROMPELST,NFROMPE,NIJSTART)
-#endif
+      !$loki loop parallel collapse(3) private(IPROC,IJ,KCOUNT) &
+      !$loki & present(ZCOMBUFR,FLD,NFROMPELST,NFROMPE,NIJSTART)
       DO INGB=1,NGBFROMPE
         DO M = ND3S, ND3E
           DO K = 1, NDIM2
             IPROC=NFROMPELST(INGB)
-#ifndef OMPGPU
+            ! Keep inner vectorisation for OpenACC (ignored by OpenMP offload,
+            ! which intentionally keeps the collapsed outer loop for AMD GPUs)
             !$acc loop vector private(IJ,KCOUNT)
-#endif
             DO IH = 1, NFROMPE(IPROC)
               IJ=NIJSTART(IPROC)+IH-1
               KCOUNT = (M - ND3S) * (NDIM2 * NFROMPE(IPROC)) + (K - 1) * NFROMPE(IPROC) + IH
@@ -274,11 +234,7 @@
           ENDDO
         ENDDO
       ENDDO
-#ifdef OMPGPU
-      !$omp end target teams distribute parallel do
-#else
-      !$acc end parallel loop
-#endif
+      !$loki end loop parallel
 #else
 !$OMP PARALLEL DO SCHEDULE(STATIC) PRIVATE(INGB,IPROC,KCOUNT,M,K,IH,IJ)
       DO INGB=1,NGBFROMPE
@@ -300,11 +256,7 @@
 
       KTAG=KTAG+1
 
-#ifdef OMPGPU
-!$omp target exit data map(delete:ZCOMBUFS,ZCOMBUFR)
-#else
-!$acc exit data delete(ZCOMBUFS,ZCOMBUFR) finalize
-#endif
+!$loki exit unstructured-data delete(ZCOMBUFS,ZCOMBUFR) finalize
       DEALLOCATE(ZCOMBUFS)
       DEALLOCATE(ZCOMBUFR)
 

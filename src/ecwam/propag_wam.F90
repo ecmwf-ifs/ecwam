@@ -100,13 +100,8 @@ SUBROUTINE PROPAG_WAM (BLK2GLO, WAVNUM, CGROUP, OMOSNH2KD, FL1, &
 IF (LHOOK) CALL DR_HOOK('PROPAG_WAM',0,ZHOOK_HANDLE)
 
 
-#ifdef OMPGPU
-!$omp target data map(to:FL1,WAVNUM,CGROUP,OMOSNH2KD,DEPTH,DELLAM1,COSPHM1,UCUR,VCUR,BLK2GLO) &
-!$omp & map(alloc:FL1_EXT,FL3_EXT,BUFFER_EXT)
-#else
-!$acc data present(FL1, WAVNUM, CGROUP, OMOSNH2KD, DEPTH, DELLAM1,COSPHM1,UCUR,VCUR,BLK2GLO) &
-!$acc & create(FL1_EXT,FL3_EXT,BUFFER_EXT)
-#endif
+!$loki structured-data present(FL1,WAVNUM,CGROUP,OMOSNH2KD,DEPTH,DELLAM1,COSPHM1,UCUR,VCUR,BLK2GLO) &
+!$loki & create(FL1_EXT,FL3_EXT,BUFFER_EXT)
       IF (NIBLO > 1) THEN
 
         IJSG = IJFROMCHNK(1,1)
@@ -122,11 +117,7 @@ IF (LHOOK) CALL DR_HOOK('PROPAG_WAM',0,ZHOOK_HANDLE)
 !!! the advection schemes are still written in block structure
 !!! mapping chuncks to block ONLY for actual grid points !!!!
 #ifdef WAM_GPU
-#ifdef OMPGPU
-        !$omp target teams distribute parallel do collapse(4)
-#else
-        !$acc parallel loop gang vector collapse(4)
-#endif
+        !$loki loop gang vector collapse(4)
 #else
 !$OMP   PARALLEL DO SCHEDULE(STATIC) PRIVATE(ICHNK, M, K, IJ)
 #endif
@@ -142,31 +133,19 @@ IF (LHOOK) CALL DR_HOOK('PROPAG_WAM',0,ZHOOK_HANDLE)
           ENDDO
         ENDDO
 #ifdef WAM_GPU
-#ifdef OMPGPU
-        !$omp end target teams distribute parallel do
-#else
-        !$acc end parallel loop
-#endif
+        !$loki end loop gang vector
 #else
 !$OMP   END PARALLEL DO
 #endif
 
 !       SET THE DUMMY LAND POINT TO 0.
-#ifdef OMPGPU
-        !$omp target teams distribute parallel do collapse(2)
-#else
-        !$acc kernels
-#endif
+        !$loki loop gang vector collapse(2)
         DO M = 1, NFRE_RED
           DO K = 1, NANG
             FL1_EXT(NSUP+1,K,M) = 0.0_JWRB 
           ENDDO
         ENDDO
-#ifdef OMPGPU
-        !$omp end target teams distribute parallel do
-#else
-        !$acc end kernels
-#endif
+        !$loki end loop gang vector
         
         IF (LLUNSTR) THEN 
 
@@ -196,27 +175,15 @@ IF (LHOOK) CALL DR_HOOK('PROPAG_WAM',0,ZHOOK_HANDLE)
            IF (LLUPDTTD) THEN
              IF (.NOT.ALLOCATED(THDC)) THEN
                ALLOCATE(THDC(IJSG:IJLG, NANG))
-#ifdef OMPGPU
-               !$omp target enter data map(alloc: THDC)
-#else
-               !$acc enter data create(THDC)
-#endif
+               !$loki unstructured-data create(THDC)
              ENDIF
              IF (.NOT.ALLOCATED(THDD)) THEN
                ALLOCATE(THDD(IJSG:IJLG, NANG))
-#ifdef OMPGPU
-               !$omp target enter data map(alloc: THDD)
-#else
-               !$acc enter data create(THDD)
-#endif
+               !$loki unstructured-data create(THDD)
              ENDIF
              IF (.NOT.ALLOCATED(SDOT)) THEN
                ALLOCATE(SDOT(IJSG:IJLG, NANG, NFRE_RED))
-#ifdef OMPGPU
-               !$omp target enter data map(alloc: SDOT)
-#else
-               !$acc enter data create(SDOT)
-#endif
+               !$loki unstructured-data create(SDOT)
              ENDIF
 
 !            NEED HALO VALUES
@@ -229,11 +196,7 @@ IF (LHOOK) CALL DR_HOOK('PROPAG_WAM',0,ZHOOK_HANDLE)
 !            DOT THETA TERM:
 
 #ifdef WAM_GPU
-#ifdef OMPGPU
-             !$omp target data map(to:BUFFER_EXT,BLK2GLO)
-#else
-             !$acc data present(BUFFER_EXT,BLK2GLO)
-#endif
+             !$loki structured-data present(BUFFER_EXT,BLK2GLO)
 #else
 !$OMP        PARALLEL DO SCHEDULE(DYNAMIC,1) PRIVATE(JKGLO, KIJS, KIJL)
 #endif
@@ -249,11 +212,7 @@ IF (LHOOK) CALL DR_HOOK('PROPAG_WAM',0,ZHOOK_HANDLE)
      &                      THDC, THDD, SDOT)
              ENDDO
 #ifdef WAM_GPU
-#ifdef OMPGPU
-             !$omp end target data
-#else
-             !$acc end data
-#endif
+             !$loki end structured-data
 #else
 !$OMP        END PARALLEL DO
 #endif
@@ -316,11 +275,7 @@ IF (LHOOK) CALL DR_HOOK('PROPAG_WAM',0,ZHOOK_HANDLE)
                DO WHILE (ISUBST <= NSTEP_LF)
 
 #ifdef WAM_GPU
-#ifdef OMPGPU
-!$omp target teams distribute parallel do collapse(4) private(IJ)
-#else
-!$acc parallel loop gang vector collapse(4) private(IJ)
-#endif
+!$loki loop gang vector collapse(4) private(IJ)
 #else
 !$OMP            PARALLEL DO SCHEDULE(STATIC,1) PRIVATE(JKGLO, M, K, IO, IJ)
 #endif
@@ -335,11 +290,7 @@ IF (LHOOK) CALL DR_HOOK('PROPAG_WAM',0,ZHOOK_HANDLE)
                    ENDDO
                  ENDDO
 #ifdef WAM_GPU
-#ifdef OMPGPU
-!$omp end target teams distribute parallel do
-#else
-!$acc end parallel loop
-#endif
+!$loki end loop gang vector
 #else
 !$OMP            END PARALLEL DO
 #endif
@@ -423,11 +374,7 @@ ENDIF  ! end sub time steps (if needed)
 !!!  So need to convert back to the nproma_wam chuncks
 !!! fictitious points (J > KIJL) keep the values of the first point in the chunk
 #ifdef WAM_GPU
-#ifdef OMPGPU
-        !$omp target teams distribute parallel do collapse(4) private(IJSB)
-#else
-        !$acc parallel loop gang vector collapse(4) private(IJSB)
-#endif
+        !$loki loop gang vector collapse(4) private(IJSB)
 #else
 !$OMP     PARALLEL DO SCHEDULE(STATIC) PRIVATE(ICHNK, M, K, J, IJSB)
 #endif
@@ -446,11 +393,7 @@ ENDIF  ! end sub time steps (if needed)
             ENDDO
           ENDDO
 #ifdef WAM_GPU
-#ifdef OMPGPU
-        !$omp end target teams distribute parallel do
-#else
-        !$acc end parallel loop
-#endif
+        !$loki end loop gang vector
 #else
 !$OMP     END PARALLEL DO
 #endif
@@ -460,11 +403,7 @@ ENDIF  ! end sub time steps (if needed)
         ENDIF  ! end propagation
 
       ENDIF ! more than one grid point
-#ifdef OMPGPU
-!$omp end target data
-#else
-!$acc end data
-#endif
+!$loki end structured-data
 
       L1STCALL=.FALSE.
       LLCHKCFL=.FALSE.

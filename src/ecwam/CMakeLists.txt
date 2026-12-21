@@ -521,6 +521,9 @@ if( HAVE_LOKI )
 
   if( HAVE_OMP_OFFLOAD )
      string( APPEND LOKI_MODE "-omp" )
+     set( LOKI_PROPAG_SUFFIX "omp" )
+  else()
+     set( LOKI_PROPAG_SUFFIX "acc" )
   endif()
 
   foreach(prec sp dp )
@@ -528,12 +531,30 @@ if( HAVE_LOKI )
 
         target_compile_definitions( ecwam_${prec} PRIVATE WAM_GPU )
 
+        set( _LOKI_PROPAG_DEFS WAM_GPU ${ECWAM_DEFINITIONS} ${ECWAM_PRIVATE_DEFINITIONS} )
+        if( prec STREQUAL "sp" )
+          list( APPEND _LOKI_PROPAG_DEFS WAM_HAVE_SINGLE_PRECISION )
+        endif()
+
         # Preprocess propags2.F90 for GPU enabled runs using Loki
         loki_transform_target( TARGET ecwam_${prec}
-          MODE "loop-unroll-fuse"
+          MODE "loop-unroll-fuse-${LOKI_PROPAG_SUFFIX}"
           FRONTEND ${LOKI_FRONTEND}
           CONFIG ${CMAKE_CURRENT_SOURCE_DIR}/ecwam_propags2_loki.config
           PLAN ${CMAKE_CURRENT_BINARY_DIR}/loki_propags2_plan_ecwam.cmake
+          SOURCES
+            ${CMAKE_CURRENT_SOURCE_DIR}/
+        )
+
+        # Lower Loki GPU directives in wave propagation routines
+        loki_transform_target( TARGET ecwam_${prec}
+          MODE "propag-${LOKI_PROPAG_SUFFIX}"
+          FRONTEND ${LOKI_FRONTEND}
+          CONFIG ${CMAKE_CURRENT_SOURCE_DIR}/ecwam_propag_loki.config
+          PLAN ${CMAKE_CURRENT_BINARY_DIR}/loki_propag_plan_ecwam.cmake
+          CPP
+          DEFINITIONS ${_LOKI_PROPAG_DEFS}
+          INCLUDES ${ecwam_intfb_includes}
           SOURCES
             ${CMAKE_CURRENT_SOURCE_DIR}/
         )
