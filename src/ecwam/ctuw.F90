@@ -141,22 +141,16 @@ IF (LHOOK) CALL DR_HOOK('CTUW',0,ZHOOK_HANDLE)
 !*        LOOP OVER FREQUENCIES.
 !         ----------------------
 
-#ifdef OMPGPU
-!$omp target teams distribute parallel do collapse(3) private(CGX,CGY,ISSU,ISSV,ADXP,ADYP,DXUP,DXDW,DYUP,DYDW,WEIGHT)
-#else
-!$acc kernels
-#endif
+!$loki loop gang vector collapse(3) private(CGX,CGY,ISSU,ISSV,ADXP,ADYP,DXUP,DXDW,DYUP,DYDW,WEIGHT)
           DO M = MSTART, MEND
 
 !*          LOOP OVER DIRECTIONS.
 !           ---------------------
-!$acc loop
 
             DO K=1,NANG
 
 !             FIND MEAN GROUP VELOCITY COMPONENTS FOR DIRECTION TH(K)+180
 !             -----------------------------------------------------------
-!$acc loop private(CGX,CGY,CGYP,IX,KY,UU,UREL,ISSU,VV,VREL,ISSV,DXP,DYP,ADXP,ADYP,DXUP,DXDW,DYUP,DYDW,DXX,DYY,GRIDAREAM1,WEIGHT)
                   DO IJ=KIJS,KIJL
 !                   IC = 1 
 
@@ -366,11 +360,7 @@ IF (LHOOK) CALL DR_HOOK('CTUW',0,ZHOOK_HANDLE)
             ENDDO  ! END LOOP OVER DIRECTIONS
 
           ENDDO  ! END LOOP OVER FREQUENCIES
-#ifdef OMPGPU
-!$omp end target teams distribute parallel do
-#else
-!$acc end kernels
-#endif
+!$loki end loop gang vector
 
 
       ELSE
@@ -418,15 +408,9 @@ IF (LHOOK) CALL DR_HOOK('CTUW',0,ZHOOK_HANDLE)
 
       DELFR0 = 0.25_JWRB*DELPRO/((FRATIO-1)*ZPI)
 
-#ifdef OMPGPU
-      !$omp target teams distribute parallel do collapse(3) &
-      !$omp & private(KP1,KM1,SP,SM,JH,TANPH,DRGP,DRGM,DRDP,DRDM,DRCP,DRCM) &
-      !$omp & private(MP1,MM1,DFP,DFM,DTHP,DTHM) map(to: THDC,THDD,SDOT)
-#else
-      !$acc parallel loop gang vector collapse(3) &
-      !$acc & private(KP1,KM1,SP,SM,JH,TANPH,DRGP,DRGM,DRDP,DRDM,DRCP,DRCM) &
-      !$acc & private(MP1,MM1,DFP,DFM,DTHP,DTHM) present(THDC,THDD,SDOT)
-#endif
+      !$loki loop gang vector collapse(3) &
+      !$loki & private(KP1,KM1,SP,SM,JH,TANPH,DRGP,DRGM,DRDP,DRDM,DRCP,DRCM) &
+      !$loki & private(MP1,MM1,DFP,DFM,DTHP,DTHM) present(THDC,THDD,SDOT)
       DO K=1,NANG
         DO M = MSTART, MEND
           DO IJ=KIJS,KIJL
@@ -501,11 +485,7 @@ IF (LHOOK) CALL DR_HOOK('CTUW',0,ZHOOK_HANDLE)
           ENDDO
         ENDDO
       ENDDO
-#ifdef OMPGPU
-      !$omp end target teams distribute parallel do
-#else
-      !$acc end parallel loop
-#endif
+      !$loki end loop gang vector
 
 !     CHECK THAT WEIGHTS ARE LESS THAN 1
 !     AND COMPUTE THEIR SUM AND CHECK IT IS LESS THAN 1 AS WELL
@@ -681,11 +661,7 @@ IF (LHOOK) CALL DR_HOOK('CTUW',0,ZHOOK_HANDLE)
 !!!!!!INCLUDE THE BLOCKING COEFFICIENTS INTO THE WEIGHTS OF THE
 !     SURROUNDING POINTS.
 
-#ifdef OMPGPU
-!$omp target teams distribute parallel do collapse(3)
-#else
-!$acc parallel loop gang vector collapse(3)
-#endif
+!$loki loop gang vector collapse(3)
       DO K=1,NANG
         DO M = MSTART, MEND
           DO IJ=KIJS,KIJL
@@ -712,11 +688,7 @@ IF (LHOOK) CALL DR_HOOK('CTUW',0,ZHOOK_HANDLE)
           ENDDO  ! END LOOP OVER GRID POINTS
         ENDDO  ! END LOOP ON FREQUENCIES
       ENDDO  ! END LOOP OVER DIRECTIONS
-#ifdef OMPGPU
-!$omp end target teams distribute parallel do
-#else
-!$acc end parallel loop
-#endif
+!$loki end loop gang vector
 
 IF (LHOOK) CALL DR_HOOK('CTUW',1,ZHOOK_HANDLE)
 
@@ -730,11 +702,7 @@ IF (LHOOK) CALL DR_HOOK('CTUW',1,ZHOOK_HANDLE)
 !       =1 IF A AND B HAVE THE SAME SIGN, 0 OTHERWISE
         USE PARKIND_WAVE, ONLY : JWIM, JWRB, JWRU
         IMPLICIT NONE
-#ifdef OMPGPU
-        !$omp declare target
-#else
-        !$acc routine seq
-#endif
+        !$loki routine seq
 
         REAL(KIND=JWRB), INTENT(IN) :: A,B
 

@@ -96,17 +96,12 @@ IF (LHOOK) CALL DR_HOOK('PROPAGS2',0,ZHOOK_HANDLE)
 !*      WITHOUT DEPTH OR/AND CURRENT REFRACTION.
 !       ----------------------------------------
 
-#ifdef OMPGPU
-          !$omp target teams distribute parallel do collapse(3) map(to:F1,F3,KLON,KLAT,KCOR,SUMWN,WLONN,WLATN, &
-          !$omp & WCORN,JXO,JYO,KCR,WKPMN,LLWKPMN,KPM)
-#else
-          !$acc parallel loop independent collapse(3) &
-          !$acc & present(F1,F3,KLON,KLAT,KCOR,SUMWN,WLONN,WLATN,WCORN,JXO,JYO,KCR,WKPMN,KPM)
-#endif
+          !$loki loop gang vector collapse(3) &
+          !$loki & present(F1,F3,KLON,KLAT,KCOR,SUMWN,WLONN,WLATN,WCORN,JXO,JYO,KCR,WKPMN,KPM)
           DO K = 1, NANG
             DO M = ND3S, ND3E
 
-#ifndef OMPGPU
+#ifndef WAM_GPU
 !DIR$ IVDEP
 !DIR$ PREFERVECTOR
 #endif
@@ -125,23 +120,13 @@ IF (LHOOK) CALL DR_HOOK('PROPAGS2',0,ZHOOK_HANDLE)
 
             ENDDO
           ENDDO
-#ifdef OMPGPU
-          !$omp end target teams distribute parallel do
-#else
-          !$acc end parallel loop 
-#endif
+          !$loki end loop gang vector
 
         ELSE
 !*      DEPTH AND CURRENT REFRACTION.
 !       -----------------------------
-#ifdef OMPGPU
-          !$omp target teams distribute parallel do collapse(3) &
-          !$omp & map(to:F1,F3,SUMWN,WLONN,KLON,WLATN,KLAT,WCORN,KCOR,WKPMN,KPM,WMPMN,MPM)
-#else
-          !$acc parallel loop independent collapse(3) &
-          !$acc & present(F1,F3,SUMWN,WLONN,KLON,WLATN,KLAT,WCORN,KCOR, &
-          !$acc &         WKPMN,KPM,WMPMN,MPM)
-#endif
+          !$loki loop gang vector collapse(3) &
+          !$loki & present(F1,F3,SUMWN,WLONN,KLON,WLATN,KLAT,WCORN,KCOR,WKPMN,KPM,WMPMN,MPM)
           DO M = ND3S, ND3E
             DO K = 1, NANG
 
@@ -204,11 +189,7 @@ IF (LHOOK) CALL DR_HOOK('PROPAGS2',0,ZHOOK_HANDLE)
 
             ENDDO
           ENDDO
-#ifdef OMPGPU
-          !$omp end target teams distribute parallel do
-#else
-          !$acc end parallel loop
-#endif
+          !$loki end loop gang vector
 
         ENDIF
 

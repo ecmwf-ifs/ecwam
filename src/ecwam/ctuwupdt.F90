@@ -87,47 +87,29 @@ DATA LFRSTCTU /.TRUE./
 
 IF (LHOOK) CALL DR_HOOK('CTUWUPDT',0,ZHOOK_HANDLE)
 
-#ifdef OMPGPU
-!$omp target data map(alloc:WLATM1,WCORM1,DP)
-#else
-!$acc data create(WLATM1,WCORM1,DP)
-#endif
+!$loki structured-data create(WLATM1,WCORM1,DP)
 
 ! DEFINE JXO, JYO, KCR
 IF (LFRSTCTU) THEN
 
   IF (.NOT. ALLOCATED(MPM)) ALLOCATE(MPM(NFRE_RED,-1:1))
-#ifdef OMPGPU
-  !$omp target enter data map(alloc:MPM)
-  !$omp target teams distribute parallel do
-#else
-  !$acc kernels
-#endif
+  !$loki unstructured-data create(MPM)
+  !$loki loop gang vector
   DO M=1,NFRE_RED
     MPM(M,-1)= MAX(1,M-1)
     MPM(M,0) = M
     MPM(M,1) = MIN(NFRE_RED,M+1)
   ENDDO
-#ifdef OMPGPU
-  !$omp end target teams distribute parallel do
-#else
-  !$acc end kernels
-#endif
+  !$loki end loop gang vector
 
   IF (.NOT. ALLOCATED(KPM)) ALLOCATE(KPM(NANG,-1:1))
   IF (.NOT. ALLOCATED(JXO)) ALLOCATE(JXO(NANG,2))
   IF (.NOT. ALLOCATED(JYO)) ALLOCATE(JYO(NANG,2))
   IF (.NOT. ALLOCATED(KCR)) ALLOCATE(KCR(NANG,4))
 
-#ifdef OMPGPU
-!$omp target enter data map(alloc:JXO, JYO, KCR, KPM)
-#endif
+  !$loki unstructured-data create(JXO, JYO, KCR, KPM)
 
-#ifdef OMPGPU
- !$omp target teams distribute parallel do map(to:COSTH,SINTH)
-#else
- !$acc kernels copyin(COSTH,SINTH)
-#endif
+  !$loki loop gang vector in(COSTH,SINTH)
   DO K=1,NANG
 
     KM1 = K-1
@@ -179,11 +161,7 @@ IF (LFRSTCTU) THEN
       ENDIF
     ENDIF
   ENDDO
-#ifdef OMPGPU
-  !$omp end target teams distribute parallel do
-#else
-  !$acc end kernels
-#endif
+  !$loki end loop gang vector
   LFRSTCTU = .FALSE.
 
 ENDIF
@@ -197,15 +175,11 @@ IF (.NOT. ALLOCATED(WLONN)) ALLOCATE(WLONN(IJS:IJL,NANG,NFRE_RED,2))
 IF (.NOT. ALLOCATED(WCORN)) ALLOCATE(WCORN(IJS:IJL,NANG,NFRE_RED,4,2))
 IF (.NOT. ALLOCATED(WKPMN)) ALLOCATE(WKPMN(IJS:IJL,NANG,NFRE_RED,-1:1))
 
-#ifdef OMPGPU
-!$omp target enter data map(alloc:SUMWN,WLATN,WLONN,WCORN,WKPMN)
-#endif
+!$loki unstructured-data create(SUMWN,WLATN,WLONN,WCORN,WKPMN)
 
 IF (IREFRA == 2 .OR. IREFRA == 3) THEN
   IF (.NOT. ALLOCATED(WMPMN)) ALLOCATE(WMPMN(IJS:IJL,NANG,NFRE_RED,-1:1))
-#ifdef OMPGPU
-  !$omp target enter data map(alloc:WMPMN)
-#endif
+  !$loki unstructured-data create(WMPMN)
 
 #ifndef WAM_GPU
   IF (.NOT. ALLOCATED(LLWLATN)) ALLOCATE(LLWLATN(NANG,NFRE_RED,2,2))
@@ -227,11 +201,7 @@ ENDIF
    NPROMA=(IJL-IJS+1)/MTHREADS + 1
 
 #ifdef WAM_GPU
-#ifdef OMPGPU
-!$omp target data map(alloc:KLAT,WLAT,KCOR,WCOR,WLATN,WLONN,WCORN)
-#else
-!$acc data present(KLAT,WLAT,KCOR,WCOR,WLATN,WLONN,WCORN)
-#endif
+!$loki structured-data create(KLAT,WLAT,KCOR,WCOR,WLATN,WLONN,WCORN)
 #else
 !$OMP   PARALLEL DO SCHEDULE(DYNAMIC,1) PRIVATE(JKGLO, KIJS, KIJL)
 #endif
@@ -242,11 +212,7 @@ DO JKGLO = IJS, IJL, NPROMA
  &                  WLATM1, WCORM1, DP)
 ENDDO
 #ifdef WAM_GPU
-#ifdef OMPGPU
-!$omp end target data
-#else
-!$acc end data
-#endif
+!$loki end structured-data
 #else
 !$OMP  END PARALLEL DO
 #endif
@@ -378,37 +344,21 @@ ENDIF
 #endif
 
 IF (ALLOCATED(THDD)) THEN
-#ifdef OMPGPU
-   !$omp target exit data map(delete: THDD)
-#else
-   !$acc exit data delete(THDD)
-#endif
+   !$loki exit unstructured-data delete(THDD)
    DEALLOCATE(THDD)
 ENDIF
 
 IF (ALLOCATED(THDC)) THEN
-#ifdef OMPGPU
-   !$omp target exit data map(delete: THDC)
-#else
-   !$acc exit data delete(THDC)
-#endif
+   !$loki exit unstructured-data delete(THDC)
    DEALLOCATE(THDC)
 ENDIF
 
 IF (ALLOCATED(SDOT)) THEN
-#ifdef OMPGPU
-   !$omp target exit data map(delete: SDOT)
-#else
-   !$acc exit data delete(SDOT)
-#endif
+   !$loki exit unstructured-data delete(SDOT)
    DEALLOCATE(SDOT)
 ENDIF
 
-#ifdef OMPGPU
-!$omp end target data
-#else
-!$acc end data
-#endif
+!$loki end structured-data
 
 IF (LHOOK) CALL DR_HOOK('CTUWUPDT',1,ZHOOK_HANDLE)
 
