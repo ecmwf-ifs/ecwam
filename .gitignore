@@ -17,4 +17,5 @@ ecbundle
 .vscode
 *.mod
 __pycache__/
+runs/*
 
